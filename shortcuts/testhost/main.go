@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,10 +24,17 @@ import (
 	"github.com/kuanfu0430/tailblink/internal/clipboard"
 	"github.com/kuanfu0430/tailblink/internal/config"
 	"github.com/kuanfu0430/tailblink/internal/pairing"
+	"github.com/kuanfu0430/tailblink/internal/webui"
 )
 
 // decoyURL 放在配對回應裡；捷徑若採納它而不是自己驗證過的網址，後續傳送就會失敗。
 const decoyURL = "https://response.invalid/v1"
+
+// simpleLifetime 與 internal/simple 的 inviteLifetime 相同；該常數未匯出，由 tests/test_build.py 核對。
+const simpleLifetime = 5 * time.Minute
+
+// joinLink 從正式配對頁取出「加入這台電腦」的連結。
+var joinLink = regexp.MustCompile(`href="(shortcuts:[^"]+)"`)
 
 type computer struct {
 	mu        sync.Mutex
@@ -33,6 +43,7 @@ type computer struct {
 	baseURL   string
 	invite    pairing.Invite
 	errorPage bool
+	pairGate  chan struct{} // 非 nil 時 /pair 等到關閉才處理，供測試在配對期間更換剪貼簿
 	requests  []string
 	memory    *clipboard.Memory
 	server    *http.Server
@@ -49,6 +60,14 @@ func (c *computer) redeem(ticket string) (pairing.Invite, config.Config, error) 
 	defer c.mu.Unlock()
 	if !c.invite.Accepts(ticket, time.Now()) {
 		return pairing.Invite{}, config.Config{}, pairing.ErrInvalidTicket
+	}
+	// 與 internal/simple 相同：簡易連線每次兌換都換新憑證，Tailscale 沿用。
+	if c.transport == pairing.TransportCloudflare {
+		token, err := config.GenerateToken()
+		if err != nil {
+			return pairing.Invite{}, config.Config{}, err
+		}
+		c.cfg.PairingToken = token
 	}
 	answer := c.invite
 	answer.BaseURL = decoyURL
@@ -86,8 +105,15 @@ func (c *computer) start(name, transport string) error {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c.mu.Lock()
 			c.requests = append(c.requests, r.Method+" "+strings.TrimPrefix(r.URL.Path, prefix))
-			failed := c.errorPage
+			failed, gate := c.errorPage, c.pairGate
 			c.mu.Unlock()
+			if gate != nil && strings.HasSuffix(r.URL.Path, "/pair") {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if failed {
 				w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 				w.WriteHeader(530)
@@ -145,7 +171,11 @@ func (f *fleet) run(ctx context.Context, in command) (any, error) {
 	case "stop":
 		c.stop()
 	case "invite":
-		expires := time.Now().Add(pairing.Lifetime)
+		lifetime := pairing.Lifetime
+		if c.transport == pairing.TransportCloudflare {
+			lifetime = simpleLifetime
+		}
+		expires := time.Now().Add(lifetime)
 		if in.Expired {
 			expires = time.Now().Add(-time.Second)
 		}
@@ -156,7 +186,22 @@ func (f *fleet) run(ctx context.Context, in command) (any, error) {
 		c.mu.Lock()
 		c.invite = invite
 		c.mu.Unlock()
-		return invite, nil
+		page := httptest.NewRecorder()
+		webui.RenderPairingPage(page, webui.PairingPage{Invite: invite})
+		link := joinLink.FindStringSubmatch(page.Body.String())
+		if link == nil {
+			return nil, errors.New("配對頁沒有加入連結")
+		}
+		return map[string]any{"invite": invite, "setup_url": invite.SetupURL(), "join_link": html.UnescapeString(link[1])}, nil
+	case "hold-pair":
+		c.mu.Lock()
+		if in.On {
+			c.pairGate = make(chan struct{})
+		} else if c.pairGate != nil {
+			close(c.pairGate)
+			c.pairGate = nil
+		}
+		c.mu.Unlock()
 	case "error-page":
 		c.mu.Lock()
 		c.errorPage = in.On

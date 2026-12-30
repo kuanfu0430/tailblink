@@ -4,6 +4,7 @@
 """
 import json
 import re
+import secrets
 
 
 class Stop(Exception):
@@ -28,15 +29,21 @@ def walk(value):
             yield from walk(item)
 
 
+# 票券效期（秒），與 internal/pairing 及 internal/simple 相同。
+LIFETIMES = {"tailscale": 15 * 60, "cloudflare": 5 * 60}
+
+
 class Computer:
-    """一台電腦的 API；行為對應 internal/api 與 internal/pairing。"""
+    """一台電腦的 API；行為對應 internal/api、internal/pairing 與 internal/simple。"""
 
     def __init__(self, device_id, name, transport, base_url, token):
         self.device_id, self.name, self.transport, self.base_url, self.token = device_id, name, transport, base_url, token
-        self.text, self.tickets, self.online, self.override = "", set(), True, {}
+        self.text, self.tickets, self.now, self.online, self.override = "", {}, 0, True, {}
 
     def invite(self, ticket):
-        self.tickets.add(ticket)
+        if self.transport == "cloudflare":
+            self.tickets.clear()  # 簡易連線只保留最新一張
+        self.tickets[ticket] = self.now + LIFETIMES[self.transport]
         return json.dumps({"version": 2, "transport": self.transport, "base_url": self.base_url, "ticket": ticket})
 
     def handle(self, method, path, headers, body):
@@ -45,9 +52,11 @@ class Computer:
         if path == "/pair":
             assert method == "POST" and "Authorization" not in headers
             assert set(body) == {"version", "ticket"} and body["version"] == "2"
-            if body["ticket"] not in self.tickets:
+            if self.now >= self.tickets.get(body["ticket"], self.now):
                 return {"ok": False, "error": {"code": "not_paired", "message": "配對已失效，請在電腦上重新顯示配對 QR。"}}
-            self.tickets.remove(body["ticket"])
+            del self.tickets[body["ticket"]]
+            if self.transport == "cloudflare":
+                self.token = secrets.token_urlsafe(32)  # 每次兌換都換新憑證，舊的立即失效
             # base_url 故意不同：捷徑只能保存自己驗證過的網址。
             return {"ok": True, "version": 2, "transport": self.transport, "base_url": "https://response.invalid/v1",
                     "device_id": self.device_id, "device_name": self.name, "token": self.token, **self.override}
@@ -61,11 +70,12 @@ class Computer:
 
 
 class Simulator:
-    def __init__(self, workflow, *, share=None, clipboard="", files=None, choose=(), computers=(), readback=lambda t: t):
+    def __init__(self, workflow, *, share=None, clipboard="", files=None, choose=(), computers=(), readback=lambda t: t,
+                 on_request=lambda simulator: None):
         self.actions = [(a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions."),
                          a["WFWorkflowActionParameters"]) for a in workflow["WFWorkflowActions"]]
         self.share, self.clipboard, self.files, self.readback = share, clipboard, dict(files or {}), readback
-        self.choose, self.computers = list(choose), list(computers)
+        self.choose, self.computers, self.on_request = list(choose), list(computers), on_request
         self.outputs, self.variables = {}, {}
         self.writes, self.menus, self.notices, self.requests, self.trace = [], [], [], [], []
         self.failed = self.cancelled = False
@@ -219,6 +229,7 @@ class Simulator:
             if url.startswith(computer.base_url + "/"):
                 path = url.removeprefix(computer.base_url)
                 self.requests.append((computer.name, p["WFHTTPMethod"], path))
+                self.on_request(self)
                 if not computer.online:
                     break
                 answer = computer.handle(p["WFHTTPMethod"], path, headers, body)

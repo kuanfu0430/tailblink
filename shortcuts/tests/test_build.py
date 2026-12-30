@@ -6,11 +6,14 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build import HOSTS_PATH, NAMES, ROOT, TARGETS, TOKEN_PATTERN, build
-from simulator import Computer, Simulator, icu, walk
-from test_hosts import lines
+from build import HOSTS_PATH, NAMES, ROOT, TARGETS, build
+from hosts import TOKEN_PATTERN, HostsWorkflow
+from simulator import LIFETIMES, Computer, Simulator, icu, walk
+from test_hosts import damaged, lines
 from workflow import rich
 
 DIRECTIONS = ("send", "pull")
@@ -21,6 +24,13 @@ REJECTED = "配對已失效，請在電腦上重新顯示配對 QR。"
 
 def actions(direction):
     return [(a["WFWorkflowActionIdentifier"], a["WFWorkflowActionParameters"]) for a in build(direction)["WFWorkflowActions"]]
+
+
+def pairing_links(invite):
+    """配對頁網址與「加入這台電腦」連結，格式同 internal/pairing/invite.go 與 internal/webui/webui.go。"""
+    data = json.loads(invite)
+    return (data["base_url"].removesuffix("/v1") + "/setup/" + data["ticket"],
+            "shortcuts://run-shortcut?" + urlencode({"input": "text", "name": NAMES["pull"], "text": invite.replace(": ", ":").replace(", ", ",")}))
 
 
 def saved(computer):
@@ -158,6 +168,14 @@ class StructureTests(unittest.TestCase):
             self.assertEqual(workflow["WFWorkflowInputContentItemClasses"], ["WFStringContentItem", "WFURLContentItem"])
         self.assertEqual([build(d)["WFWorkflowTypes"] for d in DIRECTIONS], [["ActionExtension"], []])
 
+    def test_doubles_use_the_real_ticket_lifetimes(self):
+        for source, pattern, transport in (("internal/pairing/manager.go", r"const Lifetime = (\d+) \* time\.Minute", "tailscale"),
+                                           ("internal/simple/service.go", r"const inviteLifetime = (\d+) \* time\.Minute", "cloudflare"),
+                                           ("shortcuts/testhost/main.go", r"const simpleLifetime = (\d+) \* time\.Minute", "cloudflare")):
+            found = re.search(pattern, (ROOT.parent / source).read_text(encoding="utf-8"))
+            self.assertIsNotNone(found, source)
+            self.assertEqual(int(found[1]) * 60, LIFETIMES[transport], source)
+
     def test_signed_artifacts_match_current_sources(self):
         dist = ROOT / "dist"
         manifest = json.loads((dist / "manifest.json").read_text())
@@ -185,8 +203,9 @@ class FlowTests(unittest.TestCase):
 
     def run_shortcut(self, direction, **options):
         options.setdefault("computers", self.all)
+        tokens = [c.token for c in self.all]
         result = Simulator(build(direction), **options).run()
-        for secret in [TICKET, *(c.token for c in self.all)]:
+        for secret in [TICKET, *tokens, *(c.token for c in self.all)]:
             self.assertNotIn(secret, "".join(result.notices))
         self.assertLessEqual(len(result.notices), 1)
         return result
@@ -232,6 +251,44 @@ class FlowTests(unittest.TestCase):
                     self.assertEqual(result.notices, [REJECTED])
                     self.assertNotIn("getclipboard", result.trace)
                     self.assert_untouched(result, options)
+
+    def test_text_copied_while_pairing_is_kept(self):
+        def copies(text):
+            def on_request(simulator):
+                simulator.clipboard = text
+            return on_request
+        for direction in DIRECTIONS:
+            for computer in (self.study, self.laptop):
+                for expired in (False, True):
+                    for text, expected in (("期間新複製的文字", "期間新複製的文字"), ("", ""), (computer.invite("n" * 43), None),
+                                           (f"同一張票券 {TICKET}", "")):
+                        invite = computer.invite(TICKET)
+                        if expired:
+                            computer.tickets.clear()
+                        result = self.run_shortcut(direction, clipboard=invite, on_request=copies(text))
+                        self.assertEqual(result.notices, [REJECTED if expired else f"已加入「{computer.name}」"])
+                        self.assertEqual(result.clipboard, text if expected is None else expected)
+
+    def test_ticket_lifetime_depends_on_transport(self):
+        for computer in (self.study, self.laptop):
+            for age, valid in ((LIFETIMES[computer.transport] - 1, True), (LIFETIMES[computer.transport], False)):
+                invite = computer.invite(TICKET)
+                computer.now += age
+                result = self.run_shortcut("pull", share=invite)
+                self.assertEqual(result.notices, [f"已加入「{computer.name}」" if valid else REJECTED])
+
+    def test_pairing_same_address_again_replaces_only_simple_credentials(self):
+        for computer in (self.study, self.laptop):
+            first = self.run_shortcut("pull", share=computer.invite(TICKET)).files
+            second = self.run_shortcut("pull", share=computer.invite(TICKET), files=first).files
+            self.assertEqual(second, self.hosts(computer))
+            self.assertEqual(first == second, computer.transport == "tailscale")
+            self.assertEqual(self.run_shortcut("send", clipboard="新", files=second).notices, [f"已傳到「{computer.name}」"])
+            notice = f"已傳到「{computer.name}」" if computer.transport == "tailscale" else REJECTED
+            options = dict(clipboard="舊", files=first)
+            result = self.run_shortcut("send", **options)
+            self.assertEqual((result.notices, computer.text), ([notice], "舊" if computer.transport == "tailscale" else "新"))
+            self.assert_untouched(result, options)
 
     def test_other_pair_errors_keep_the_ticket(self):
         def error(**values):
@@ -323,6 +380,7 @@ class FlowTests(unittest.TestCase):
                 options = dict(clipboard=json.dumps(data, indent=2), files=self.hosts(self.office))
                 result = self.run_shortcut(direction, **options)
                 self.assertIn("更新該電腦的 TailBlink", result.notices[0])
+                self.assertIn("先複製其他文字", result.notices[0])
                 self.assertEqual(result.requests, [])
                 self.assert_untouched(result, options)
 
@@ -394,6 +452,37 @@ class FlowTests(unittest.TestCase):
             result = self.run_shortcut("send", share=secret, files=files)
             self.assertEqual((result.requests, result.writes, result.menus), ([], [], []))
 
+    def test_pairing_page_address_and_join_link_are_not_sent(self):
+        for files in ({}, self.hosts(self.office), self.hosts(*self.all)):
+            for computer in (self.study, self.laptop):
+                for link in pairing_links(computer.invite(TICKET)):
+                    for text in (link, f"\n {link}\r\n"):
+                        for options in (dict(clipboard=text, files=files), dict(share=text, clipboard="手機原文", files=files)):
+                            result = self.run_shortcut("send", **options)
+                            self.assertIn("按「加入這台電腦」", result.notices[0])
+                            self.assertIn("沒有送出", result.notices[0])
+                            self.assertEqual((result.requests, result.menus), ([], []))
+                            self.assertNotIn(CONNECT, result.trace)
+                            self.assert_untouched(result, options)
+
+    def test_similar_links_and_articles_are_still_sent(self):
+        texts = ["https://example.com/setup/" + TICKET, "https://study.example.ts.net/", "https://study.example.ts.net/tailblink/setup/short",
+                 "https://quiet-river.trycloudflare.com/", f"https://evil.example/?u=https://quiet-river.trycloudflare.com/setup/{TICKET}",
+                 "shortcuts://run-shortcut?name=Other&input=text&text=hi", "shortcuts://run-shortcut?name=" + NAMES["pull"],
+                 "shortcuts://open-shortcut?name=x"]
+        for computer in (self.study, self.laptop):
+            address, link = pairing_links(computer.invite(TICKET))
+            texts += [f"請開啟 {address}", f"{address} 是配對頁", f"{address}\n{address}", f"說明：\n{link}", f"{link} 這是連結", f"{link}\n第二行"]
+        for text in texts:
+            result = self.run_shortcut("send", clipboard=text, files=self.hosts(self.office))
+            self.assertEqual((result.notices, self.office.text), (["已傳到「Office $1」"], text))
+
+    def test_pairing_links_do_not_affect_pull(self):
+        self.office.text = pairing_links(self.study.invite(TICKET))[0]
+        for text in pairing_links(self.laptop.invite(TICKET)):
+            result = self.run_shortcut("pull", clipboard=text, files=self.hosts(self.office))
+            self.assertEqual((result.notices, result.clipboard), (["已從「Office $1」取回"], self.office.text))
+
     def test_failures_keep_clipboard_and_never_try_another_host(self):
         for index, computer in enumerate(self.all):
             hint = "Tailscale" if computer.transport == "tailscale" else "重新掃描電腦上的 QR"
@@ -416,15 +505,43 @@ class FlowTests(unittest.TestCase):
                     self.assert_untouched(result, options)
                 computer.online, computer.override, computer.token = True, {}, token
 
-    def test_damaged_saved_host_stops_before_network(self):
-        for change in ({"base_url": "https://evil.example/v1"}, {"token": "短"}, {"transport": "cloudflare"}):
-            files = {HOSTS_PATH: lines({**saved(self.study), **change})}
-            for direction in DIRECTIONS:
-                options = dict(clipboard="文字", files=files)
-                result = self.run_shortcut(direction, **options)
-                self.assertIn("重新掃描電腦上的 QR", result.notices[0])
-                self.assertEqual(result.requests, [])
-                self.assert_untouched(result, options)
+    def test_damaged_list_stops_before_network(self):
+        for computer in (self.study, self.laptop):
+            for name, bad in damaged(lines(saved(computer))).items():
+                for text in (bad, f"{lines(saved(self.office))}\n{bad}", f"{bad}\n\n{lines(saved(self.office))}\n"):
+                    for direction in DIRECTIONS:
+                        with self.subTest(name, direction=direction, text=text):
+                            options = dict(clipboard="文字", files={HOSTS_PATH: text})
+                            result = self.run_shortcut(direction, **options)
+                            self.assertIn("重新掃描電腦上的 QR", result.notices[0])
+                            self.assertIn("少了的電腦也要重新加入", result.notices[0])
+                            self.assertEqual((result.requests, result.menus), ([], []))
+                            self.assertNotIn(CONNECT, result.trace)
+                            self.assert_untouched(result, options)
+
+    def test_pairing_again_repairs_a_damaged_list(self):
+        for computer in (self.study, self.laptop):
+            for name, bad in damaged(lines(saved(computer))).items():
+                for direction in DIRECTIONS:
+                    with self.subTest(name, direction=direction):
+                        files = {HOSTS_PATH: f"{lines(saved(self.office))}\n{bad}"}
+                        result = self.run_shortcut(direction, share=computer.invite(TICKET), files=files)
+                        self.assertEqual(result.notices, [f"已加入「{computer.name}」"])
+                        self.assertEqual(result.files, self.hosts(self.office, computer))
+                        for index, chosen in enumerate((self.office, computer)):
+                            sent = self.run_shortcut("send", clipboard=name, files=result.files, choose=[index])
+                            self.assertEqual((sent.notices, chosen.text), ([f"已傳到「{chosen.name}」"], name))
+
+    def test_pair_leaves_exactly_one_entry_or_does_not_write(self):
+        files = self.hosts(self.office, self.study, self.office)
+        self.assertEqual(self.run_shortcut("send", share=self.office.invite(TICKET), files=files).files, self.hosts(self.study, self.office))
+        for broken in (lambda w, label, text, line, device_id: text,
+                       lambda w, label, text, line, device_id: w.text(label + "/twice", line, "\n", line)):
+            with mock.patch.object(HostsWorkflow, "upsert", broken):
+                options = dict(clipboard=self.study.invite(TICKET), files=self.hosts(self.office))
+                result = self.run_shortcut("pull", **options)
+            self.assertIn("無法保存", result.notices[0])
+            self.assert_untouched(result, options)
 
     # ---- 移除 ----
 
@@ -438,6 +555,13 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn(CONNECT, result.trace)
         result = self.run_shortcut("pull", choose=[3], **options)
         self.assertTrue(result.cancelled)
+        self.assert_untouched(result, options)
+
+    def test_remove_reports_success_only_when_the_host_is_gone(self):
+        options = dict(clipboard="手機原文", files=self.hosts(*self.all))
+        with mock.patch.object(HostsWorkflow, "remove", lambda w, label, text, device_id: text):
+            result = self.run_shortcut("pull", choose=[3, 1], **options)
+        self.assertIn("無法", result.notices[0])
         self.assert_untouched(result, options)
 
 

@@ -8,12 +8,21 @@ from __future__ import annotations
 from workflow import Workflow, attachment, rich
 
 FIELDS = ("device_id", "device_name", "transport", "base_url", "token")
-# 只認整行的 JSON 物件，空行、空白行與檔尾換行自然不算一台。
-LINE_PATTERN = r"(?m)^\{[^\r\n]+\}$"
 OPTION_PATTERN = r"(?m)^[^\r\n]+$"
-DEVICE_ID_PATTERN = r"\Ah_[0-9a-f]{32}\z"
+DEVICE_ID = "h_[0-9a-f]{32}"
 # Zl／Zp（U+2028、U+2029）在 ICU 也算換行，會讓一筆被切成兩行。
-NAME_PATTERN = r'\A[^"\\\p{Cc}\p{Zl}\p{Zp}]{1,64}\z'
+NAME = r'[^"\\\p{Cc}\p{Zl}\p{Zp}]{1,64}'
+TOKEN = "[A-Za-z0-9_-]{43}"
+DEVICE_ID_PATTERN, NAME_PATTERN, TOKEN_PATTERN = (rf"\A{part}\z" for part in (DEVICE_ID, NAME, TOKEN))
+
+
+def line_format(targets: dict) -> str:
+    """有效的一行：compose() 寫出的完整格式，欄位順序固定、沒有多餘空白。
+
+    讀取、計數、更新、移除與損壞判斷都只用這一個定義；targets 為各連線方式的網址規則。
+    """
+    target = "|".join(rf'"transport":"{transport}","base_url":"{url}"' for transport, url in targets.items())
+    return rf'\{{"device_id":"{DEVICE_ID}","device_name":"{NAME}",(?:{target}),"token":"{TOKEN}"\}}'
 
 
 def variable(name: str) -> dict:
@@ -25,6 +34,10 @@ REPEAT_INDEX = variable("Repeat Index")
 
 
 class HostsWorkflow(Workflow):
+    def __init__(self, direction, targets):
+        super().__init__(direction)
+        self.line = line_format(targets)
+
     # ---- 基本動作 ----
 
     def repeat(self, label, items):
@@ -66,7 +79,11 @@ class HostsWorkflow(Workflow):
         return self.equals(label + "/verified", self.load(label + "/readback", path), text)
 
     def lines(self, label, text):
-        return self.match(label, text, LINE_PATTERN)
+        return self.match(label, text, rf"(?m)^{self.line}$")
+
+    def damaged_lines(self, label, text):
+        """不是空白、也不是有效格式的行。"""
+        return self.match(label, text, rf"(?m)^(?!{self.line}$)[^\r\n]*\S[^\r\n]*$")
 
     def compose(self, label, values):
         """組出一行 JSON，解析回原欄位都相同才有輸出。values 須先各自通過格式檢查。"""
@@ -90,35 +107,44 @@ class HostsWorkflow(Workflow):
         return [part for key in FIELDS for part in (values[key], "\n")]
 
     def upsert(self, label, text, line, device_id):
-        """同一 device_id 原地替換，沒有才附加在最後；其他行逐字保留。"""
+        """同一 device_id 原地替換，沒有才附加在最後；其他有效行逐字保留，無效行捨棄。"""
         self.repeat(label + "/each", self.lines(label + "/lines", text))
-        self.begin(label + "/hit", self._has_id(label + "/id", REPEAT_ITEM, device_id))
+        self.begin(label + "/hit", self.has_id(label + "/id", REPEAT_ITEM, device_id))
         self.text(label + "/new", line)
         self.otherwise(label + "/hit")
         self.text(label + "/keep", REPEAT_ITEM)
         self.end(label + "/hit")
         kept = self.join(label + "/kept", self.end_repeat(label + "/each"))
-        self.begin(label + "/found", self._has_id(label + "/exists", text, device_id))
+        # 只在有效行裡找；用原始全文會把損壞的同一台當成已更新，結果少一台卻顯示成功。
+        self.begin(label + "/found", self.has_id(label + "/exists", kept, device_id))
         self.text(label + "/replaced", kept)
         self.otherwise(label + "/found")
         self.text(label + "/appended", kept, "\n", line)
         return self._clean(label, self.end(label + "/found"))
 
     def remove(self, label, text, device_id):
+        """移除同一 device_id 的每一行；無效行一併捨棄。"""
         self.repeat(label + "/each", self.lines(label + "/lines", text))
-        self.begin(label + "/hit", self._has_id(label + "/id", REPEAT_ITEM, device_id))
+        self.begin(label + "/hit", self.has_id(label + "/id", REPEAT_ITEM, device_id))
         self.action("nothing", label + "/drop")
         self.otherwise(label + "/hit")
         self.text(label + "/keep", REPEAT_ITEM)
         self.end(label + "/hit")
         return self._clean(label, self.join(label + "/kept", self.end_repeat(label + "/each")))
 
-    def _has_id(self, label, value, device_id):
+    def has_one(self, label, text, device_id):
+        """這台恰好一筆才有輸出。"""
+        entry = ('"device_id":"', device_id, '"')
+        return self.match(label, text, rich(r"(?s)\A(?!.*", *entry, ".*", *entry, ").*", *entry))
+
+    def has_id(self, label, value, device_id):
         # 所有欄位都不含引號，所以鍵名不可能由電腦名稱偽造。
         return self.match(label, value, rich('"device_id":"', device_id, '"'))
 
     def _clean(self, label, text):
-        return self.join(label + "/clean", self.lines(label + "/clean-lines", text))
+        """只留有效行；完全相同的行只留最後一筆，重複的同一台因此在更新後合併。"""
+        return self.join(label + "/clean", self.match(label + "/clean-lines", text,
+                                                      rf"(?m)^({self.line})$(?![\s\S]*^\1$)"))
 
     # ---- 選擇 ----
 

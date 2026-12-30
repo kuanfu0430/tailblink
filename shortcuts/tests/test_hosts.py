@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from build import TARGETS
 from hosts import FIELDS, HostsWorkflow, NAME_PATTERN
 from simulator import Simulator, icu
 from workflow import rich
@@ -12,8 +13,11 @@ from workflow import rich
 PATH = "Test/hosts.txt"
 
 
+URLS = {"tailscale": "https://{}.example.ts.net/tailblink/v1", "cloudflare": "https://{}.trycloudflare.com/v1"}
+
+
 def host(tail, name, transport="tailscale"):
-    return dict(zip(FIELDS, ("h_" + "0" * 28 + tail, name, transport, f"https://{tail}.example/v1", "T" * 43)))
+    return dict(zip(FIELDS, ("h_" + "0" * 28 + tail, name, transport, URLS[transport].format(tail), "T" * 43)))
 
 
 def lines(*items):
@@ -25,9 +29,26 @@ OFFICE_A, OFFICE_B = host("c3c3", "Office PC"), host("d4d4", "Office PC", "cloud
 DEV_NEW = host("b2b2", "R&D ${2} $0 v2.1 🚀", "cloudflare")
 
 
+def damaged(line):
+    """同一行的各種損壞；只要不是捷徑自己寫出的完整格式就無效。"""
+    item = json.loads(line)
+    swapped = {**{"token": item["token"]}, **item}
+    return {"少了結尾": line[:-1], "少了開頭": line[1:], "截斷": line[:60], "冒號後有空白": line.replace(":", ": ", 1),
+            "逗號後有空白": json.dumps(item, ensure_ascii=False), "行首空白": " " + line, "行尾空白": line + " ",
+            "少一欄": lines({k: v for k, v in item.items() if k != "transport"}), "多一欄": lines({**item, "x": "1"}),
+            "順序不同": lines(swapped), "兩筆黏在一起": line + line, "其他文字": "conflict",
+            "識別碼": lines({**item, "device_id": "h_1"}), "名稱": lines({**item, "device_name": ""}),
+            "憑證": lines({**item, "token": "短"}), "網址": lines({**item, "base_url": "https://evil.example/v1"}),
+            "連線方式與網址不符": lines({**item, "transport": "cloudflare" if item["transport"] == "tailscale" else "tailscale"})}
+
+
+def upsert(old, item):
+    return lambda w: w.upsert("u", w.text("t", old), w.text("line", lines(item)), w.text("id", item["device_id"]))
+
+
 def run(build, **options):
     """build(w) 回傳要觀察的輸出；以方括號包住，空值也看得出來。"""
-    w = HostsWorkflow("test")
+    w = HostsWorkflow("test", TARGETS)
     w.action("output", "out", WFOutput=rich("[", build(w), "]"))
     return Simulator({"WFWorkflowActions": w.actions}, **options).run()
 
@@ -44,9 +65,36 @@ class HostsTests(unittest.TestCase):
             self.check(lambda w: w.count("n", w.lines("l", w.load("f", PATH))), count,
                        files={} if text is None else {PATH: text})
 
+    def test_only_the_exact_written_format_is_a_line(self):
+        for item in (DEV, OFFICE_B):
+            for name, bad in damaged(lines(item)).items():
+                for text, valid in ((bad, ""), (lines(STUDY) + "\n" + bad, lines(STUDY)), (bad + "\n\n" + lines(STUDY), lines(STUDY))):
+                    with self.subTest(name, text=text):
+                        self.check(lambda w: w.lines("l", w.text("t", text)), valid)
+                        self.check(lambda w: w.count("n", w.damaged_lines("d", w.text("t", text))), 1)
+        for text in ("", "\n \t\n", lines(STUDY), f"\n{lines(STUDY, DEV)}\n  \n{lines(OFFICE_B)}\n"):
+            self.check(lambda w: w.damaged_lines("d", w.text("t", text)), "")
+
+    def test_upsert_drops_damaged_lines_and_leaves_exactly_one(self):
+        for name, bad in damaged(lines(DEV)).items():
+            for item in (DEV, DEV_NEW):
+                with self.subTest(name):
+                    self.check(upsert(lines(STUDY) + "\n" + bad, item), lines(STUDY, item))
+                    self.check(upsert(bad + "\n" + lines(STUDY), item), lines(STUDY, item))
+        for old in ((DEV, DEV), (DEV, STUDY, DEV_NEW), (DEV, DEV_NEW, DEV, STUDY)):
+            result = run(upsert(lines(*old), DEV_NEW)).notices[0]
+            self.assertEqual(sorted(result[1:-1].split("\n")), sorted(lines(*{i["device_id"]: i for i in (*old, DEV_NEW)}.values()).split("\n")))
+
+    def test_has_exactly_one(self):
+        for old, expected in (((), False), ((STUDY,), False), ((STUDY, DEV), True), ((DEV,), True), ((DEV, STUDY, DEV_NEW), False)):
+            result = run(lambda w: w.has_one("one", w.text("t", lines(*old)), w.text("id", DEV["device_id"])))
+            self.assertEqual(result.notices != ["[]"], expected)
+
+    def test_remove_drops_damaged_lines(self):
+        for bad in damaged(lines(DEV)).values():
+            self.check(lambda w: w.remove("r", w.text("t", f"{bad}\n{lines(STUDY, OFFICE_A)}"), w.text("id", STUDY["device_id"])), lines(OFFICE_A))
+
     def test_upsert_keeps_position_and_other_lines(self):
-        def upsert(old, item):
-            return lambda w: w.upsert("u", w.text("t", old), w.text("line", lines(item)), w.text("id", item["device_id"]))
         self.check(upsert("", STUDY), lines(STUDY))
         self.check(upsert(f"\n{lines(STUDY)}\n\n{lines(DEV)}\n", OFFICE_A), lines(STUDY, DEV, OFFICE_A))
         self.check(upsert(lines(STUDY, DEV, OFFICE_A), DEV_NEW), lines(STUDY, DEV_NEW, OFFICE_A))
@@ -92,7 +140,7 @@ class HostsTests(unittest.TestCase):
         def select(text):
             def handle(options, found):
                 w.action("output", "handled", WFOutput=rich("移除：", w.pick("p", found, w.choose("c", options, "哪一台？"))))
-            w = HostsWorkflow("test")
+            w = HostsWorkflow("test", TARGETS)
             w.action("output", "out", WFOutput=rich("[", w.select("s", w.text("t", text), "？", "移除電腦…", handle), "]"))
             return {"WFWorkflowActions": w.actions}
         self.assertEqual(Simulator(select(lines(STUDY))).run().menus, [])

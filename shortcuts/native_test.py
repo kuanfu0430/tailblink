@@ -12,12 +12,13 @@ import os
 import plistlib
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from build import ADD_HELP, DIRECTIONS, REMOVE_OPTION, ROOT, build
+from build import ADD_HELP, DAMAGED_HELP, DIRECTIONS, LINK_HELP, REMOVE_OPTION, ROOT, build
 from hosts import FIELDS
 from sign import command
 
@@ -76,7 +77,12 @@ class Computer:
         return json.dumps({**dict(zip(FIELDS, values)), **changes}, ensure_ascii=False, separators=(",", ":"))
 
     def invite(self, **options):
-        return json.dumps(self.call("invite", **options))
+        return json.dumps(self.call("invite", **options)["invite"])
+
+    def links(self):
+        """正式配對頁的網址與「加入這台電腦」連結。"""
+        page = self.call("invite")
+        return page["setup_url"], page["join_link"]
 
     def exhaust_pair_limit(self):
         """用無效票券耗盡正式伺服器每分鐘的配對次數；重新 start 後歸零。"""
@@ -148,6 +154,11 @@ class Suite:
         assert self.hosts.read_text() == "\n".join(c.saved() for c in computers), self.hosts.read_text()
         assert self.clipboard() == clipboard
 
+    def joined(self, computer, message):
+        """確認加入成功，並取得簡易連線兌換後的新憑證。"""
+        assert message == f"已加入「{computer.name}」", (message, self.error)
+        computer.update(computer.call("state"))
+
     # ---- 案例 ----
 
     def no_hosts(self):
@@ -160,7 +171,7 @@ class Suite:
     def pair_from_link(self):
         self.reset()
         self.hosts.unlink()
-        assert self.shortcut("pull", self.study.invite()) == "已加入「書房電腦 🖥️」", self.error
+        self.joined(self.study, self.shortcut("pull", self.study.invite()))
         self.unchanged(self.study)
         self.study.expect("電腦原文", "POST /v1/pair")
 
@@ -168,7 +179,7 @@ class Suite:
         self.reset(self.study)
         for count, (direction, computer) in enumerate((("send", self.office), ("pull", self.tunnel)), 2):
             self.clipboard(computer.invite())
-            assert self.shortcut(direction) == "已加入「Office $1」", self.error
+            self.joined(computer, self.shortcut(direction))
             self.unchanged(*self.all[:count], clipboard="")
             computer.expect("電腦原文", "POST /v1/pair")
 
@@ -180,14 +191,51 @@ class Suite:
         self.study.start()
         assert old != self.tunnel.saved()
         for computer in (self.tunnel, self.study):
-            assert self.shortcut("send", computer.invite()) == f"已加入「{computer.name}」", self.error
+            self.joined(computer, self.shortcut("send", computer.invite()))
         self.unchanged(*self.all)
+
+    def pair_same_address_again(self):
+        self.reset(self.office, self.tunnel)
+        old = self.hosts.read_text()
+        self.joined(self.tunnel, self.shortcut("pull", self.tunnel.invite()))
+        self.unchanged(self.office, self.tunnel)
+        new = self.hosts.read_text()
+        assert old != new and self.tunnel.base_url in old and self.tunnel.base_url in new
+        assert self.shortcut("send", choose=[(SEND_PROMPT, 2)]) == "已傳到「Office $1」", self.error
+        self.tunnel.expect("手機原文", "POST /v1/pair", "POST /v1/clipboard/text")
+        self.write_hosts(old)
+        assert "配對已失效" in self.shortcut("send", "舊清單", [(SEND_PROMPT, 2)]), self.error
+        assert self.tunnel.call("state")["text"] == "手機原文"
+
+    def copy_while_pairing(self):
+        def copy(computer):
+            for _ in range(200):
+                if "POST /v1/pair" in computer.call("state")["requests"]:
+                    self.clipboard("期間新複製的文字")
+                    break
+                time.sleep(0.1)
+            computer.call("hold-pair", on=False)
+
+        for direction, computer in (("send", self.study), ("pull", self.tunnel)):
+            for expired in (False, True):
+                self.reset(self.office)
+                self.clipboard(computer.invite(expired=expired))
+                computer.call("hold-pair", on=True)
+                user = threading.Thread(target=copy, args=(computer,))
+                user.start()
+                message = self.shortcut(direction)
+                user.join()
+                if expired:
+                    assert "配對已失效" in message, self.error
+                else:
+                    self.joined(computer, message)
+                self.unchanged(self.office, *([] if expired else [computer]), clipboard="期間新複製的文字")
 
     def switch_transport(self):
         self.reset(*self.all)
         self.office.transport = "cloudflare"
         self.office.start()
-        assert self.shortcut("pull", self.office.invite()) == "已加入「Office $1」", self.error
+        self.joined(self.office, self.shortcut("pull", self.office.invite()))
         self.unchanged(*self.all)
         self.office.transport = "tailscale"
         self.office.start()
@@ -196,7 +244,7 @@ class Suite:
         for computer in (self.study, self.tunnel):
             self.reset(self.office)
             used = computer.invite()
-            assert self.shortcut("pull", used), self.error
+            self.joined(computer, self.shortcut("pull", used))
             self.reset(self.office)
             for direction, ticket in (("send", used), ("pull", computer.invite(expired=True))):
                 self.clipboard(ticket)
@@ -359,14 +407,51 @@ class Suite:
         for computer in self.all:
             computer.expect("電腦原文")
 
-    def damaged(self):
+    def pairing_links_stay(self):
+        for computer in (self.study, self.tunnel):
+            self.reset(self.office)
+            for link in computer.links():
+                self.clipboard(link)
+                assert self.shortcut("send") == LINK_HELP, self.error
+                assert self.shortcut("send", f"{link}\n") == LINK_HELP, self.error
+                self.unchanged(self.office, clipboard=link)
+                self.office.expect("電腦原文")
+                article = f"請開啟 {link}\n再按加入"
+                assert self.shortcut("send", article) == "已傳到「Office $1」", self.error
+                self.office.expect(article, "POST /v1/clipboard/text")
+                assert self.shortcut("pull") == "已從「Office $1」取回", self.error
+                assert self.clipboard() == article
+                self.office.call("set-text", text="電腦原文")
+            computer.expect("電腦原文")
+
+    def damaged_list(self):
         self.reset()
-        for change in ({"base_url": "https://evil.example/v1"}, {"token": "短"}, {"transport": "cloudflare"}):
-            self.write_hosts(self.study.saved(**change))
+        good, line = self.office.saved(), self.study.saved()
+        cases = (line[:-1], line.replace(":", ": ", 1), " " + line, line + line, self.study.saved(base_url="https://evil.example/v1"),
+                 self.study.saved(token="短"), self.study.saved(transport="cloudflare"), "其他文字")
+        for index, bad in enumerate(cases):
+            lines = (bad, "", good) if index % 2 else (good, bad)
+            self.write_hosts(*lines)
             for direction in DIRECTIONS:
-                assert "設定已損壞" in self.shortcut(direction), self.error
+                assert self.shortcut(direction) == DAMAGED_HELP, (lines, self.error)
+            assert self.hosts.read_text() == "\n".join(lines)
         assert self.clipboard() == "手機原文"
         self.study.expect("電腦原文")
+        self.office.expect("電腦原文")
+
+    def repair_list(self):
+        for computer in (self.study, self.tunnel):
+            for damage in (lambda line: line[:-1], lambda line: line.replace(":", ": ", 1)):
+                self.reset()
+                self.write_hosts(self.office.saved(), damage(computer.saved()))
+                self.joined(computer, self.shortcut("pull", computer.invite()))
+                self.unchanged(self.office, computer)
+                for row, chosen in enumerate((self.office, computer), 1):
+                    assert self.shortcut("send", choose=[(SEND_PROMPT, row)]) == f"已傳到「{chosen.name}」", self.error
+                    assert chosen.call("state")["text"] == "手機原文"
+        self.reset(self.office, self.study, self.office)
+        self.joined(self.office, self.shortcut("pull", self.office.invite()))
+        self.unchanged(self.study, self.office)
 
     def run(self, only):
         cases = (
@@ -374,6 +459,8 @@ class Suite:
             ("由連結加入第一台：讀回一致、不傳送、保留剪貼簿", self.pair_from_link),
             ("由剪貼簿加入第二台 A 與第三台 B：清除票券", self.pair_more_from_clipboard),
             ("重新加入：換網址、憑證與名稱，位置不變", self.pair_again_keeps_position),
+            ("同一個簡易連線網址重新配對：新清單可用、舊憑證被拒", self.pair_same_address_again),
+            ("配對期間新複製的文字不被清除", self.copy_while_pairing),
             ("同一台由 A 改為 B，位置不變", self.switch_transport),
             ("剪貼簿票券重放與過期：清除票券、清單不變，下次可正常取回", self.bad_tickets),
             ("連結帶入的過期票券：剪貼簿不變", self.bad_tickets_from_link),
@@ -390,7 +477,9 @@ class Suite:
             ("空值不清空、不送出", self.empty),
             ("1 MiB 與超量", self.limits),
             ("電腦憑證不當成文字送出", self.credentials_stay),
-            ("損壞的設定在連線前停止", self.damaged),
+            ("配對頁網址與加入連結不送出，文章照常傳送，取回不受影響", self.pairing_links_stay),
+            ("清單有損壞的行：停止、不發請求、不顯示清單", self.damaged_list),
+            ("重新加入後修復清單，兩台都在；重複的一台合併", self.repair_list),
         )
         for label, case in cases:
             if only and not any(part in case.__name__ for part in only.split(",")):
