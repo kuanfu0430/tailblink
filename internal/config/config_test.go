@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -56,7 +57,7 @@ func TestUpgradeVersion1KeepsPairingAndAddsDeviceIDOnce(t *testing.T) {
 	}
 }
 
-func TestDeviceIDIsRandomAndValidated(t *testing.T) {
+func TestDeviceIDIsUniquePerInstallAndValidated(t *testing.T) {
 	first, _, err := LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +67,7 @@ func TestDeviceIDIsRandomAndValidated(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !specDeviceID.MatchString(first.DeviceID) || first.DeviceID == second.DeviceID {
-		t.Fatalf("device_id 應各自隨機：%q %q", first.DeviceID, second.DeviceID)
+		t.Fatalf("每次安裝的 device_id 應不同：%q %q", first.DeviceID, second.DeviceID)
 	}
 	path := filepath.Join(t.TempDir(), "config.json")
 	for _, id := range []string{"", "h_", "h_" + strings.Repeat("A", 32), "h_" + strings.Repeat("a", 31), "h_" + strings.Repeat("a", 33), "x_" + strings.Repeat("a", 32), "h_" + strings.Repeat("a", 32) + "\\n"} {
@@ -85,6 +86,102 @@ func TestDeviceIDIsRandomAndValidated(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("version 1 不應接受 device_id")
+	}
+}
+
+func writeVersion1(t *testing.T, path string) {
+	t.Helper()
+	body := `{"version":1,"device_name":"pc","pairing_token":"` + testToken + `"}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 多個程序可能同時升級同一份設定，輸掉寫檔的一方仍會使用記憶體中的值，因此每次推導都必須相同。
+func TestIndependentUpgradesAgreeOnDeviceID(t *testing.T) {
+	// 固定值：推導方式若改變，尚未升級與已升級的程序會各得不同結果。
+	const want = "h_dd8933c244a5cb69087a4e26d88e3f90"
+	for range 2 {
+		path := filepath.Join(t.TempDir(), "config.json")
+		writeVersion1(t, path)
+		if cfg, _, err := LoadOrCreate(path); err != nil || cfg.DeviceID != want {
+			t.Fatalf("獨立升級得到 %q（%v），預期 %q", cfg.DeviceID, err, want)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeVersion1(t, path)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			store, _, err := OpenStore(path)
+			if err != nil {
+				// Windows 不允許取代另一方正在讀取的檔案；該程序會啟動失敗，不會留下不同的值。
+				if runtime.GOOS != "windows" {
+					t.Error(err)
+				}
+				return
+			}
+			if got := store.Snapshot().DeviceID; got != want {
+				t.Errorf("並行升級得到 %q", got)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	// 仍在執行的舊版 Agent 可能把設定寫回 version 1；再次升級仍須是同一台電腦。
+	writeVersion1(t, path)
+	if cfg, _, err := LoadOrCreate(path); err != nil || cfg.DeviceID != want {
+		t.Fatalf("寫回 version 1 後再升級得到 %q（%v）", cfg.DeviceID, err)
+	}
+}
+
+func TestRotatingTokenKeepsDeviceID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	store, _, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := store.Snapshot()
+	if err := store.Update(func(c *Config) error { return c.RotateToken() }); err != nil {
+		t.Fatal(err)
+	}
+	reopened, _, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, after := range []Config{store.Snapshot(), reopened.Snapshot()} {
+		if after.PairingToken == before.PairingToken || after.DeviceID != before.DeviceID {
+			t.Fatalf("輪替後 device_id 改變或 token 未更新：%+v → %+v", before, after)
+		}
+	}
+}
+
+func TestReadModeNeverWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "config.json")
+	if mode, err := ReadMode(path); err != nil || mode != "choose" {
+		t.Fatalf("設定不存在應視為新安裝：%q %v", mode, err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("查詢連線方式不得建立設定")
+	}
+	path = filepath.Join(t.TempDir(), "config.json")
+	writeVersion1(t, path)
+	before, _ := os.ReadFile(path)
+	if mode, err := ReadMode(path); err != nil || mode != "tailscale" {
+		t.Fatalf("version 1 預設應為 Tailscale：%q %v", mode, err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatalf("查詢連線方式改寫了設定：%s", after)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadMode(path); err == nil {
+		t.Fatal("損壞的設定應回報錯誤")
 	}
 }
 

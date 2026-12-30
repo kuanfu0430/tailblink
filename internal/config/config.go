@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ const (
 	tokenBytes         = 32
 	fallbackDeviceName = "TailBlink 電腦"
 	maxPublicNameRunes = 64
+	modeChoose         = "choose" // 新安裝尚未選擇連線方式
 )
 
 var deviceIDPattern = regexp.MustCompile(`\Ah_[0-9a-f]{32}\z`)
@@ -32,7 +34,7 @@ var ErrUnsupportedVersion = errors.New("不支援的設定版本")
 // Config 是桌面 Agent 唯一的持久設定，不包含任何剪貼簿內容。
 type Config struct {
 	Version int `json:"version"`
-	// DeviceID 讓手機認得同一台電腦；隨機產生、永久保存，不是憑證，也不含硬體資訊。
+	// DeviceID 讓手機認得同一台電腦；首次建立或升級時產生後永久保存，不是憑證，也不含硬體資訊。
 	DeviceID        string `json:"device_id"`
 	DeviceName      string `json:"device_name"`
 	TailscaleDevice string `json:"tailscale_device,omitempty"`
@@ -145,15 +147,22 @@ func load(path string) (cfg Config, upgraded bool, err error) {
 		return Config{}, false, err
 	}
 	if cfg.Version == 1 && cfg.DeviceID == "" {
-		if cfg.DeviceID, err = generateDeviceID(); err != nil {
-			return Config{}, false, err
-		}
+		cfg.DeviceID = deriveDeviceID(cfg.PairingToken)
 		cfg.Version, upgraded = CurrentVersion, true
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, false, err
 	}
 	return cfg, upgraded, nil
+}
+
+// ReadMode 只查詢連線方式，不建立也不升級設定；檔案不存在時視同尚未選擇的新安裝。
+func ReadMode(path string) (string, error) {
+	cfg, err := Load(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return modeChoose, nil
+	}
+	return cfg.Mode(), err
 }
 
 func LoadOrCreate(path string) (Config, bool, error) {
@@ -183,17 +192,13 @@ func LoadOrCreate(path string) (Config, bool, error) {
 	if err != nil {
 		return Config{}, false, err
 	}
-	deviceID, err := generateDeviceID()
-	if err != nil {
-		return Config{}, false, err
-	}
 	cfg = Config{
 		Version:         CurrentVersion,
-		DeviceID:        deviceID,
+		DeviceID:        deriveDeviceID(token),
 		DeviceName:      hostname,
 		TailscaleDevice: hostname,
 		PairingToken:    token,
-		ConnectionMode:  "choose",
+		ConnectionMode:  modeChoose,
 	}
 	if err := Save(path, cfg); err != nil {
 		return Config{}, false, err
@@ -269,12 +274,14 @@ func GenerateToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-func generateDeviceID() (string, error) {
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		return "", fmt.Errorf("無法產生裝置識別碼: %w", err)
-	}
-	return "h_" + hex.EncodeToString(raw), nil
+// deriveDeviceID 由當下的配對 token 單向推導裝置識別碼。多個程序可能同時升級同一份設定，
+// 若各自隨機產生，記憶體與磁碟的值會不同，重啟後手機會視為另一台電腦；推導則必得相同結果，
+// 不需跨程序鎖。只在首次建立或升級時呼叫，之後以存檔的值為準，輪替 token 不會改變。
+// token 是 256-bit 隨機值，無法由截短的雜湊反推或窮舉，公開識別碼不會洩漏 token。
+// 前綴隔離用途；改動它會使同一份舊設定得到不同識別碼。
+func deriveDeviceID(token string) string {
+	sum := sha256.Sum256([]byte("tailblink device_id:" + token))
+	return "h_" + hex.EncodeToString(sum[:16])
 }
 
 func ValidToken(token string) bool {
@@ -283,7 +290,7 @@ func ValidToken(token string) bool {
 }
 
 func (c Config) Validate() error {
-	if c.Mode() != "tailscale" && c.Mode() != "simple" && c.Mode() != "choose" {
+	if c.Mode() != "tailscale" && c.Mode() != "simple" && c.Mode() != modeChoose {
 		return errors.New("連線方式無效，原設定未變更")
 	}
 	if c.Version != CurrentVersion {

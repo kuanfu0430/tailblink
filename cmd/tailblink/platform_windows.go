@@ -72,8 +72,9 @@ func defaultWindowsInstaller() windowsInstaller {
 			if err != nil {
 				return false, err
 			}
-			cfg, _, err := config.LoadOrCreate(path)
-			return cfg.Mode() != "tailscale", err
+			// 只查詢；此時舊版 Agent 可能仍在執行，不得改寫它的設定。
+			mode, err := config.ReadMode(path)
+			return mode != "tailscale", err
 		},
 	}
 }

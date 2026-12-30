@@ -202,7 +202,10 @@ func TestSetupAndDownloads(t *testing.T) {
 			t.Fatal("仍提供簡易連線專用捷徑")
 		}
 	}
-	pair(t, s)
+	// 必須兌換頁面本身的票券；另產生新 QR 也會使舊頁面失效，無法證明兌換後失效。
+	if w := simpleRequest(s, "/v1/pair", "", `{"version":2,"ticket":"`+p.Ticket+`"}`); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
 	if simpleRequest(s, "/setup/"+p.Ticket, "", "").Code != 404 {
 		t.Fatal("已使用頁面仍可用")
 	}
