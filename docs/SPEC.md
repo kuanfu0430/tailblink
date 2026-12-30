@@ -36,7 +36,7 @@
 - [x] 2026-12-30 使用者選定兩支共用捷徑，並指定以 iPhone／iPad 已安裝 Tailscale 為前提，免除無 Tailscale 手機的測試。
 - [x] 桌面端 `device_id`、票券配對與配對頁（15.5）；三輪獨立審查的 P0–P2 已處理。
 - [x] 15.7 的實機可行性驗證完成，採用單一 `hosts.txt` 與分享選單清單。
-- [x] 正式捷徑改為兩支通用，簡易連線專用捷徑已移除；macOS 15.8.3 原生測試 19 組通過。
+- [x] 正式捷徑改為兩支通用，簡易連線專用捷徑已移除；macOS 15.8.3 原生測試 21 組通過。
 - [ ] M3 整體審查，以及 iPhone、Windows、Linux 實機驗收（15.8）。
 
 目前決策：Git 只追蹤目前版本的完整 Windows ZIP、Linux tar.gz 與其 checksum；裸執行檔、staging 及其他中繼輸出仍忽略。過往發行包保留於 Git 歷史，不保留在目前工作樹，避免測試者下載到舊品牌成品。
@@ -455,7 +455,7 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 - CI：format、vet、race tests、Windows x64 build、Linux x86_64 build、捷徑資料流與成品來源雜湊。
 - alpha.7：本機測試涵蓋完整交易保持 OS thread、所有成功／失敗／panic 路徑清理、狀態／讀寫互斥、取消、短暫占用恢復、永久占用截止及非占用錯誤不重試。舊版語意的隔離副本在「執行緒遷移」與「並行操作」兩項測試失敗，修正後通過。
 - Windows 原生測試 `TestWindowsClipboardIntegration` 含 100 輪 Unicode 寫入／狀態／讀回、90 個並行查詢／傳輸、另一 OS thread 持鎖後釋放、等待取消及持續占用後恢復；CI 的可丟棄 Windows runner 以 `TAILBLINK_WINDOWS_CLIPBOARD_TEST=1` 啟用。一般 go test 會略過此實體剪貼簿測試，避免改寫開發者內容。本次只完成 Windows 測試 EXE 交叉編譯，未取得 Windows 執行結果。
-- 2026-12-30 M3 macOS 15.8.3 原生測試 19 組通過：QA 版由正式 builder 產生，只替換清單路徑、網址規則、Connect 與通知輸出；`testhost` 在 127.0.0.1 模擬兩台 A 與一台 B。不代表 iPhone 或真實網路。
+- 2026-12-30 M3 macOS 15.8.3 原生測試 21 組通過：QA 版由正式 builder 產生，只替換清單路徑、網址規則、Connect 與通知輸出；`testhost` 在 127.0.0.1 模擬兩台 A 與一台 B。不代表 iPhone 或真實網路。
 - 2026-09-05 舊版單主機捷徑的 macOS 原生整合：17/17 通過。正式簽署成品已在 Mac 以中文名稱匯入並重開；QA 副本與設定已清理，原始剪貼簿已還原。涵蓋首次配對保存／讀回、分享 Unicode/CRLF/跳脫、剪貼簿 fallback、網址、取回、雙向空值、配對憑證拒送、1 MiB／超量、四種無效設定、失效 token、失敗配對保留設定及損壞設定修復。
 - 原生測試從同一 builder 產生 QA 捷徑，只替換設定路徑、loopback URL 規則、移除 iOS ConnectIntent、將通知換為原生 Stop and Output；HTTP、檔案、JSON 與剪貼簿動作保持原生。testhost 使用真實 API 與記憶體剪貼簿，port 由 OS 在 127.0.0.1 分配。這些結果不代表 iPhone、Windows 剪貼簿或 Tailscale 跨裝置連線已驗收。
 
@@ -656,7 +656,7 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 - 依 `transport` 驗證網址：`tailscale` 只接受 `https://*.ts.net/tailblink/v1`，`cloudflare` 只接受 `https://*.trycloudflare.com/v1`。保存已驗證的原始網址，不採納伺服器回傳的另一個網址。
 - 所有電腦的憑證集中在同一檔案，手機或 iCloud 帳號外洩的影響範圍隨之擴大；維持各電腦可獨立撤銷。
 - 已知限制：寫入後讀回不符時會提示失敗，但檔案可能已改變；另一台裝置若在 iCloud 尚未同步 `hosts.txt` 前就加入電腦，可能覆蓋既有清單（推論，未實測）。兩者重新掃碼加入即可恢復。
-- 票券來自剪貼簿時，加入成功或被電腦判定失效（`not_paired`）後清除，避免下次執行又嘗試配對；連線失敗不清除。
+- 票券來自剪貼簿時，加入成功或被電腦判定失效（`not_paired`）後清除，避免下次執行又嘗試配對；連線失敗不清除。因此簡易連線重啟後，若剪貼簿仍是舊網址的票券，捷徑會停在原生連線錯誤，複製其他文字或重新掃碼即可恢復。
 
 ### 15.5 桌面端與配對協定
 
