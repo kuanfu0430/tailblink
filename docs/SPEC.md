@@ -38,7 +38,8 @@
 - [x] 15.7 的實機可行性驗證完成，採用單一 `hosts.txt` 與分享選單清單。
 - [x] 正式捷徑改為兩支通用，簡易連線專用捷徑已移除；macOS 15.8.3 原生測試 25 組通過。
 - [x] M3 整體審查兩輪完成：第一輪 P1 一條、P2 兩條、P3 三條均已修正並複審通過，剩一條 P3 為可接受行為（8.2）。
-- [ ] M3 於 iPhone、Windows、Linux 的實機驗收（15.8）。
+- [x] 2026-12-30 使用者回報 iPhone 與 Windows 實機測通，並授權合併、推送與發行 `v0.2.0-alpha.6`。範圍見 15.8。
+- [ ] M3 其餘實機驗收：多台電腦選單、簡易連線、Linux 桌面（15.8）。
 
 目前決策：Git 只追蹤目前版本的完整 Windows ZIP、Linux tar.gz 與其 checksum；裸執行檔、staging 及其他中繼輸出仍忽略。過往發行包保留於 Git 歷史，不保留在目前工作樹，避免測試者下載到舊品牌成品。
 
@@ -496,9 +497,9 @@ Windows alpha 只有在「下載後雙擊一次、至多一次必要 UAC、iPhon
 
 ## 11. 發布
 
-以下套件內容描述 M3 起的組成；目前已發行的 alpha.5 仍含四支舊捷徑。目前版本為 **v0.2.0-alpha.5**（重開機重新配對修正，見 0.4），Windows 與 Linux 完整包由乾淨來源 commit `448ea1b` 建置，實際 commit 記錄於套件內 `SOURCE.txt`。先前 alpha.3 的建置來源為 `d2ec58333f7283d17e269ffeb18cfed34a7896ce`；不覆寫歷史套件的來源追溯記錄。
+目前版本為 **v0.2.0-alpha.6**（兩支捷徑通吃所有電腦，見第 15 節），Windows 與 Linux 完整包由合併後的乾淨來源 commit 建置，實際 commit 記錄於套件內 `SOURCE.txt`；標籤 `v0.2.0-alpha.6` 指向同一 commit，GitHub Release 由 release workflow 從該標籤建置。先前 alpha.3 的建置來源為 `d2ec58333f7283d17e269ffeb18cfed34a7896ce`；不覆寫歷史套件的來源追溯記錄。
 
-目前 Git 工作樹追蹤 `dist/TailBlink-v0.2.0-alpha.5-windows-x64.zip`、`dist/TailBlink-v0.2.0-alpha.5-linux-x64.tar.gz` 及兩者 `.sha256`。舊版套件只保留在 Git 歷史及既有 Release，不留在目前檔案樹；早期 alpha.6／alpha.7 的相容性及本機建置紀錄不能套用到完整更名版本。
+目前 Git 工作樹追蹤 `dist/TailBlink-v0.2.0-alpha.6-windows-x64.zip`、`dist/TailBlink-v0.2.0-alpha.6-linux-x64.tar.gz` 及兩者 `.sha256`。舊版套件只保留在 Git 歷史及既有 Release，不留在目前檔案樹；早期 alpha.6／alpha.7 的相容性及本機建置紀錄不能套用到完整更名版本。
 
 Windows 套件包含 `TailBlink.exe`、已核對雜湊的 `tailblink-cloudflared-*`、第三方授權、`README-Windows.txt`、`Start-TailBlink.cmd`、`Uninstall-TailBlink.cmd`、兩支 signed Shortcuts、`VERSION.txt`、`SOURCE.txt` 與涵蓋全部附帶檔案的 `SHA256SUMS.txt`。完整解壓後直接雙擊 EXE，不要求終端機或 Go toolchain；CMD 入口維持 ASCII／CRLF 及完整引號路徑。
 
@@ -710,5 +711,7 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 | AC-MH-07 | 移除一台只影響該筆；撤銷一台電腦的憑證不影響其他電腦。 |
 | AC-MH-08 | 舊設定自動補 `device_id` 且 token 不變；舊版配對資料顯示更新提示。 |
 | AC-MH-09 | Unicode、多行、1 MiB／超量、空值與分享選單沿用既有回歸；iPhone 實機與 Mac QA 分開記錄。 |
+
+實機紀錄（2026-12-30）：使用者依步驟以測試版在 Windows 11 由 alpha.5 升級，iPhone 重裝兩支捷徑、加入電腦並經 Tailscale 傳送與取回，回報測試成功，未逐項回報。多台電腦的選單、取消與移除，以及 Linux 桌面，仍未有實機結果。簡易連線當日無法驗收：本機建立的臨時隧道已連上，但 Cloudflare 權威 DNS 查無網址，cloudflared 2026.8.3 與 2026.12.2 相同，原因未定。
 
 依據：[Tailscale 捷徑動作](https://tailscale.com/docs/features/mac-ios-shortcuts)、[VPN On Demand](https://tailscale.com/docs/features/client/ios-vpn-on-demand)、[Tailscale Services 主機限制](https://tailscale.com/docs/features/tailscale-services)、[Web Share Target 未支援](https://bugs.webkit.org/show_bug.cgi?id=194593)。捷徑無法攔截連線失敗為既有開發紀錄與搜尋未見反證，尚無官方明文。

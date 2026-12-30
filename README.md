@@ -8,14 +8,14 @@ TailBlink 是透過 Tailscale 私有網路或臨時 HTTPS 隧道，連接 iPhone
 
 ## 下載與安裝
 
-目前版本：**v0.2.0-alpha.5**。請完整解壓套件，不要只取出主程式，附帶的 `tailblink-cloudflared-*` 是簡易連線所需的隧道程式。
+目前版本：**v0.2.0-alpha.6**。請完整解壓套件，不要只取出主程式，附帶的 `tailblink-cloudflared-*` 是簡易連線所需的隧道程式。
 
-- [Windows x64 完整安裝包](dist/TailBlink-v0.2.0-alpha.5-windows-x64.zip)（[SHA-256](dist/TailBlink-v0.2.0-alpha.5-windows-x64.zip.sha256)）：解壓後雙擊 `TailBlink.exe`。不需安裝 Go 或其他 runtime。
-- [Linux x64 完整安裝包](dist/TailBlink-v0.2.0-alpha.5-linux-x64.tar.gz)（[SHA-256](dist/TailBlink-v0.2.0-alpha.5-linux-x64.tar.gz.sha256)）：在 Debian 13／Ubuntu 26.04 的 GNOME Wayland 桌面解壓後執行 `bash install.sh`；安裝器按需安裝 `wl-clipboard` 並建立使用者服務。
+- [Windows x64 完整安裝包](dist/TailBlink-v0.2.0-alpha.6-windows-x64.zip)（[SHA-256](dist/TailBlink-v0.2.0-alpha.6-windows-x64.zip.sha256)）：解壓後雙擊 `TailBlink.exe`。不需安裝 Go 或其他 runtime。
+- [Linux x64 完整安裝包](dist/TailBlink-v0.2.0-alpha.6-linux-x64.tar.gz)（[SHA-256](dist/TailBlink-v0.2.0-alpha.6-linux-x64.tar.gz.sha256)）：在 Debian 13／Ubuntu 26.04 的 GNOME Wayland 桌面解壓後執行 `bash install.sh`；安裝器按需安裝 `wl-clipboard` 並建立使用者服務。
 
-> 本頁說明的是下一版 alpha.6 的使用方式：兩支捷徑就能操作所有電腦。alpha.6 尚未提供下載；上方的 alpha.5 仍是每種連線各用一組捷徑，請依套件內的說明與配對頁操作。
+alpha.6 改成兩支捷徑就能操作所有電腦，不再每台電腦、每種連線各裝一組。**從舊版升級必須重新安裝捷徑，並重新加入每台電腦**，步驟見[從舊版升級](#從舊版升級)。
 
-alpha.5 修正「每次重開機都要重新配對」：原因是更名前的舊版仍設為開機自啟，開機時搶走 TailBlink 的連接埠。新版啟動時會自動停用舊版自啟並結束舊版程式。從 alpha.3／alpha.4 升級請完整解壓並雙擊新版 EXE；配對與手機捷徑都保留，不需重新配對。
+Windows 與 iPhone 經 Tailscale 的操作已由使用者實機測通。Linux 桌面與簡易連線的新版流程尚未實機驗收；Linux 需要 x86_64 的 GNOME Wayland 桌面，不支援 X11 或沒有圖形桌面的主機。
 
 套件內 `SHA256SUMS.txt` 涵蓋全部附帶檔案；`SOURCE.txt` 記錄建置所用的原始碼 commit。
 
