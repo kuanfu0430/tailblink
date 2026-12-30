@@ -5,11 +5,12 @@
 """
 from __future__ import annotations
 
-from build import Workflow, attachment, rich
+from workflow import Workflow, attachment, rich
 
 FIELDS = ("device_id", "device_name", "transport", "base_url", "token")
 # 只認整行的 JSON 物件，空行、空白行與檔尾換行自然不算一台。
 LINE_PATTERN = r"(?m)^\{[^\r\n]+\}$"
+OPTION_PATTERN = r"(?m)^[^\r\n]+$"
 DEVICE_ID_PATTERN = r"\Ah_[0-9a-f]{32}\z"
 # Zl／Zp（U+2028、U+2029）在 ICU 也算換行，會讓一筆被切成兩行。
 NAME_PATTERN = r'\A[^"\\\p{Cc}\p{Zl}\p{Zp}]{1,64}\z'
@@ -24,9 +25,6 @@ REPEAT_INDEX = variable("Repeat Index")
 
 
 class HostsWorkflow(Workflow):
-    def uid(self, label: str) -> str:
-        return super().uid("hosts-v1/" + label)
-
     # ---- 基本動作 ----
 
     def repeat(self, label, items):
@@ -151,24 +149,30 @@ class HostsWorkflow(Workflow):
         return self.action("getitemfromlist", label + "/line", WFInput=lines,
                            WFItemSpecifier="Item At Index", WFItemIndex=index)
 
-    def select(self, label, text, prompt):
+    def choose(self, label, options, prompt):
+        """使用者取消時會直接結束整支捷徑，後面的動作都不執行；呼叫前只能讀、不能有副作用。"""
+        return self.action("choosefromlist", label, WFInput=options,
+                           WFChooseFromListActionPrompt=prompt,
+                           WFChooseFromListActionSelectMultiple=False)
+
+    def select(self, label, text, prompt, extra=None, handle=None):
         """一台直接回傳；兩台以上跳一次清單。沒有電腦時輸出為空，由呼叫端處理。
 
-        使用者取消時「從列表中選擇」會直接結束整支捷徑，後面的動作都不執行；
-        呼叫端須在此之前只讀不寫。
+        extra 是只在兩台以上時附在清單最後的選項；選到時執行 handle(選項, 各行)，
+        該段必須自行結束捷徑。
         """
         lines = self.lines(label + "/lines", text)
-        self.begin_multiple(label + "/multiple", self.count(label + "/count", lines))
-        labels = self.labels(label + "/labels", text, lines)
-        chosen = self.action("choosefromlist", label + "/choose", WFInput=labels,
-                             WFChooseFromListActionPrompt=prompt,
-                             WFChooseFromListActionSelectMultiple=False)
+        self.begin(label + "/multiple", self.count(label + "/count", lines), 2, WFNumberValue="1")
+        options = menu = self.labels(label + "/labels", text, lines)
+        if extra:
+            listed = self.text(label + "/menu", self.join(label + "/listed", options), "\n", extra)
+            menu = self.match(label + "/options", listed, OPTION_PATTERN)
+        chosen = self.choose(label + "/choose", menu, prompt)
+        if extra:
+            self.begin(label + "/extra", self.equals(label + "/is-extra", chosen, extra))
+            handle(options, lines)
+            self.end(label + "/extra")
         self.text(label + "/picked", self.pick(label + "/pick", lines, chosen))
         self.otherwise(label + "/multiple")
         self.text(label + "/only", lines)
         return self.end(label + "/multiple")
-
-    def begin_multiple(self, label, count):
-        self.action("conditional", label, WFInput={"Type": "Variable", "Variable": count},
-                    WFCondition=2, WFNumberValue="1", WFControlFlowMode=0,
-                    GroupingIdentifier=self.uid(label))

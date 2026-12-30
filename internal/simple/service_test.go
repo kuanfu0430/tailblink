@@ -198,9 +198,6 @@ func TestSetupAndDownloads(t *testing.T) {
 		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), want) {
 			t.Fatal("應提供與 Tailscale 入口相同的已簽署捷徑")
 		}
-		if old := simpleRequest(s, "/shortcuts/TailBlink-Simple-"+d+".shortcut", "", ""); old.Code != 404 {
-			t.Fatal("仍提供簡易連線專用捷徑")
-		}
 	}
 	// 必須兌換頁面本身的票券；另產生新 QR 也會使舊頁面失效，無法證明兌換後失效。
 	if w := simpleRequest(s, "/v1/pair", "", `{"version":2,"ticket":"`+p.Ticket+`"}`); w.Code != 200 {

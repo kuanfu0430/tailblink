@@ -2,7 +2,7 @@
 """用相同腳本產生本機及 CI 發行包，釘選 cloudflared 並核對全部檔案。"""
 import argparse, hashlib, io, json, os, pathlib, shutil, subprocess, tarfile, urllib.request, zipfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-SHORTCUTS=['TailBlink-Send.shortcut','TailBlink-Pull.shortcut','TailBlink-Simple-Send.shortcut','TailBlink-Simple-Pull.shortcut']
+SHORTCUTS=['TailBlink-Send.shortcut','TailBlink-Pull.shortcut']
 
 def digest(data):return hashlib.sha256(data).hexdigest()
 def write_text(path,text):

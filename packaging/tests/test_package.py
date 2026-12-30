@@ -13,6 +13,11 @@ spec.loader.exec_module(package)
 
 
 class PackageTests(unittest.TestCase):
+    def test_packages_exactly_the_signed_shortcuts(self):
+        signed = {path.name for path in (package.ROOT / 'shortcuts/dist').glob('*.shortcut')}
+        self.assertEqual(set(package.SHORTCUTS), signed)
+        self.assertEqual(package.SHORTCUTS, ['TailBlink-Send.shortcut', 'TailBlink-Pull.shortcut'])
+
     def test_linux_archive_permissions_and_line_endings(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

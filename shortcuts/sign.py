@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from build import ROOT, build
+from build import DIRECTIONS, ROOT, build
 
 
 def semantic(workflow):
@@ -53,7 +53,7 @@ def main():
     parser.add_argument("--verify", action="store_true", help="只驗證，不重新簽署")
     args = parser.parse_args()
     manifest = {}
-    for direction in ("send", "pull"):
+    for direction in DIRECTIONS:
         workflow = build(direction)
         raw = plistlib.dumps(workflow, fmt=plistlib.FMT_BINARY, sort_keys=True)
         artifact = ROOT / "dist" / f"TailBlink-{direction.title()}.shortcut"

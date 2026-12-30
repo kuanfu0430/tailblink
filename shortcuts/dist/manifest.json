@@ -1,12 +1,12 @@
 {
   "TailBlink-Send.shortcut": {
-    "source_sha256": "ae391cdd79c5566c0795f7a75981cce4100dba4b80b1f4d347dd4f0a971bb1bc",
-    "artifact_sha256": "563d7eeabc2511c7c8cf799c39959d90fcb6ac316c990f48a2ef6109844731ae",
-    "actions": 104
+    "source_sha256": "78ced1b3d75ab84514e0cb3f0ff5cf8a24e295136011ef538f11f51f4500bb06",
+    "artifact_sha256": "522b809e7c91677f9ddf7d5979edadfe2f7aa1227d05743da15c166b5bcc98cf",
+    "actions": 223
   },
   "TailBlink-Pull.shortcut": {
-    "source_sha256": "424f939efb1ef5606ee4775680ca8017ce25dc751946ace1524e0b349e864277",
-    "artifact_sha256": "c6ba4102501ea5d2f506ba8bf24727afc3613d7ccf3071d4db77d6072ca41ac4",
-    "actions": 93
+    "source_sha256": "1f8e26cfe68360fd9f97e1ac87388ec55ed06747a4bc317788c34bd0ed347c63",
+    "artifact_sha256": "2ba3bbfed12d8eca60d022270029a4849312bdb7542428e807f2722da300f88d",
+    "actions": 265
   }
 }

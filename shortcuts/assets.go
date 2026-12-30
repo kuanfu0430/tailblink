@@ -4,12 +4,6 @@ package shortcutassets
 import _ "embed"
 
 var (
-	//go:embed dist/TailBlink-Simple-Send.shortcut
-	SimpleSend []byte
-
-	//go:embed dist/TailBlink-Simple-Pull.shortcut
-	SimplePull []byte
-
 	//go:embed dist/TailBlink-Send.shortcut
 	Send []byte
 

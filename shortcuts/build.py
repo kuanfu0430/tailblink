@@ -1,222 +1,174 @@
 #!/usr/bin/env python3
-"""可重建的 iOS 原生捷徑；只在建置電腦執行 Python，手機不需額外 App。"""
+"""產生「TailBlink：傳送」與「TailBlink：取回」；只在建置電腦執行 Python，手機不需額外 App。"""
 from __future__ import annotations
 
 import argparse
-import json
 import plistlib
-import uuid
 from pathlib import Path
 
+from hosts import DEVICE_ID_PATTERN, LINE_PATTERN, NAME_PATTERN, HostsWorkflow
+from workflow import SHORTCUT_INPUT
+
 ROOT = Path(__file__).resolve().parent
-CONFIG_PATH = "TailBlink/config.json"
-BASE_PATTERN = r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+\.ts\.net/tailblink/v1\z"
+DIRECTIONS = ("send", "pull")
+# 名稱同時是配對頁的下載檔名與 shortcuts:// 連結目標（internal/webui），不可單獨更改。
+NAMES = {"send": "TailBlink：傳送", "pull": "TailBlink：取回"}
+HOSTS_PATH = "TailBlink/hosts.txt"
+# 每種連線方式只接受自己的網址；憑證不會送往其他網域。
+TARGETS = {
+    "tailscale": r"https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+\.ts\.net/tailblink/v1",
+    "cloudflare": r"https://[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com/v1",
+}
 TOKEN_PATTERN = r"\A[A-Za-z0-9_-]{43}\z"
-# 僅識別配對意圖，真正的欄位驗證在 JSON 解析後進行。
-PAIRING_PATTERN = r'(?s)\A\s*\{(?=.*"base_url"\s*:)(?=.*"token"\s*:).*\}\s*\z'
-PAIRING_HELP = "配對資料無效或尚未設定。請回到電腦掃描 TailBlink QR，按「複製配對資料」，再執行本捷徑。"
+# 只用來辨識配對資料與憑證，欄位在解析後逐一驗證；清單檔本身也符合，因此不會被當成文字送出。
+CREDENTIAL_PATTERN = r'(?s)\A\s*\{(?=.*"base_url"\s*:)(?=.*"(?:ticket|token)"\s*:).*\}\s*\z'
+LEGACY_PATTERN = r'(?s)\A(?!.*"ticket"\s*:).+|"version"\s*:\s*"?1"?\s*[,}]'
+
+ADD_HELP = "還沒有電腦。請用相機掃描電腦上的 TailBlink QR，再按「加入這台電腦」。"
+LEGACY_HELP = "這是舊版 TailBlink 的配對資料。請先更新該電腦的 TailBlink，再重新掃描 QR。"
+PAIRING_HELP = "配對資料無效，沒有加入電腦。請重新掃描電腦上的 QR。"
+RESPONSE_HELP = "電腦的配對回應無效，沒有加入電腦。請重新掃描電腦上的 QR。"
+SAVE_HELP = "無法保存電腦清單。請確認已開啟 iCloud 雲碟，並允許捷徑存取檔案，再重新掃描電腦上的 QR。"
+REMOVE_HELP = "無法保存電腦清單。請確認已開啟 iCloud 雲碟，並允許捷徑存取檔案後再試。"
+DAMAGED_HELP = "這台電腦的設定已損壞。請重新掃描電腦上的 QR。"
+TAILSCALE_HELP = ("電腦回應無效。請確認電腦已開機，且 Tailscale 與 TailBlink 都在執行；"
+                  "仍無法使用時，請重新掃描電腦上的 QR。")
+CLOUDFLARE_HELP = "電腦回應無效，連線網址可能已更換。請重新掃描電腦上的 QR。"
+REMOVE_OPTION = "移除電腦…"
 
 
-def attachment(value: dict) -> dict:
-    return {"Value": value, "WFSerializationType": "WFTextTokenAttachment"}
+class TailBlinkWorkflow(HostsWorkflow):
+    def __init__(self, direction, hosts_path, targets):
+        super().__init__(direction)
+        self.hosts_path = hosts_path
+        self.target_pattern = r"\A(?:" + "|".join(rf"{key}\n{url}" for key, url in targets.items()) + r")\z"
+
+    def target(self, label, data, message):
+        """取出並一起驗證連線方式與網址，兩者不相配也視為無效。"""
+        transport = self.value(label + "/transport", data, "transport")
+        base = self.value(label + "/base", data, "base_url")
+        self.require(label + "/target", self.text(label + "/target-text", transport, "\n", base),
+                     self.target_pattern, message)
+        return transport, base
+
+    def connect(self, label, transport):
+        """只有 Tailscale 電腦才啟動 VPN；回傳該連線方式的錯誤提示。"""
+        self.begin(label, self.match(label + "/tailscale", transport, r"\Atailscale\z"))
+        self.action("io.tailscale.ipn.ios.ConnectIntent", label + "/vpn", ShowWhenRun=False,
+                    AppIntentDescriptor={"TeamIdentifier": "W5364U7YZB", "BundleIdentifier": "io.tailscale.ipn.ios",
+                                         "Name": "Tailscale", "AppIntentIdentifier": "ConnectIntent"})
+        self.action("delay", label + "/wait", WFDelayTime=2)
+        self.text(label + "/help-a", TAILSCALE_HELP)
+        self.otherwise(label)
+        self.text(label + "/help-b", CLOUDFLARE_HELP)
+        return self.end(label)
+
+    def set_clipboard(self, label, value):
+        self.action("setclipboard", label, WFInput=value, WFLocalOnly=True)
+
+    def input_text(self):
+        """有捷徑輸入時完全不讀剪貼簿；選單出現前就固定內容。"""
+        self.begin("source", SHORTCUT_INPUT)
+        self.text("shared", self.action("detect.text", "shared-text", WFInput=SHORTCUT_INPUT))
+        self.otherwise("source")
+        clipboard = self.action("getclipboard", "clipboard")
+        self.text("copied", self.action("detect.text", "clipboard-text", WFInput=clipboard))
+        return self.end("source")
+
+    def pair(self, candidate, hosts):
+        """以票券換取憑證並更新清單，然後結束；寫檔之前的任何失敗都不影響既有清單。"""
+        self.begin("pair/legacy", self.match("pair/is-legacy", candidate, LEGACY_PATTERN))
+        self.stop("pair/legacy", LEGACY_HELP)
+        self.end("pair/legacy")
+        data = self.action("detect.dictionary", "pair/data", WFInput=candidate)
+        self.require("pair/version", self.value("pair/version-value", data, "version"), r"\A2\z", PAIRING_HELP)
+        ticket = self.value("pair/ticket", data, "ticket")
+        self.require("pair/ticket-valid", ticket, TOKEN_PATTERN, PAIRING_HELP)
+        transport, base = self.target("pair", data, PAIRING_HELP)
+        response = self.request("pair/exchange", base, "/pair", invalid=self.connect("pair/connect", transport),
+                                body={"version": "2", "ticket": ticket})
+        self.require("pair/response-version", self.value("pair/response-version-value", response, "version"),
+                     r"\A2\z", RESPONSE_HELP)
+        device_id = self.value("pair/device-id", response, "device_id")
+        self.require("pair/device-id-valid", device_id, DEVICE_ID_PATTERN, RESPONSE_HELP)
+        token = self.value("pair/token", response, "token")
+        self.require("pair/token-valid", token, TOKEN_PATTERN, RESPONSE_HELP)
+        usable = self.match("pair/usable-name", self.value("pair/name-value", response, "device_name"), NAME_PATTERN)
+        self.begin("pair/name", usable)
+        self.text("pair/own-name", usable)
+        self.otherwise("pair/name")
+        self.text("pair/default-name", "TailBlink 電腦")
+        name = self.end("pair/name")
+        # 保存自己驗證過的 transport 與網址，不採納回應裡的值。
+        line = self.compose("pair/line", dict(device_id=device_id, device_name=name, transport=transport,
+                                              base_url=base, token=token))
+        self.stop_unless("pair/composed", line, RESPONSE_HELP)
+        updated = self.upsert("pair/update", hosts, line, device_id)
+        self.stop_unless("pair/saved", self.save("pair/save", updated, self.hosts_path), SAVE_HELP)
+        # 票券只能用一次；留在剪貼簿會讓下次執行又嘗試配對。
+        self.begin("pair/from-clipboard", SHORTCUT_INPUT, 101)
+        self.set_clipboard("pair/clear-clipboard", self.text("pair/empty", ""))
+        self.end("pair/from-clipboard")
+        self.stop("pair/done", "已加入「", name, "」")
+
+    def remove_host(self, hosts):
+        def handle(options, lines):
+            line = self.pick("remove/pick", lines, self.choose("remove/choose", options, "要移除哪一台？"))
+            host = self.action("detect.dictionary", "remove/host", WFInput=line)
+            device_id = self.value("remove/device-id", host, "device_id")
+            self.require("remove/device-id-valid", device_id, DEVICE_ID_PATTERN, DAMAGED_HELP)
+            updated = self.remove("remove/update", hosts, device_id)
+            self.stop_unless("remove/saved", self.save("remove/save", updated, self.hosts_path), REMOVE_HELP)
+            self.stop("remove/done", "已移除「", self.value("remove/name", host, "device_name"), "」")
+        return handle
+
+    def host(self, line):
+        """驗證選到的那一行；回傳名稱、網址、憑證與錯誤提示。"""
+        data = self.action("detect.dictionary", "host/data", WFInput=line)
+        token = self.value("host/token", data, "token")
+        self.require("host/token-valid", token, TOKEN_PATTERN, DAMAGED_HELP)
+        transport, base = self.target("host", data, DAMAGED_HELP)
+        name = self.value("host/name", data, "device_name")
+        return name, base, token, self.connect("host/connect", transport)
 
 
-def rich(*parts) -> dict:
-    text, attachments = "", {}
-    for part in parts:
-        if isinstance(part, dict):
-            offset = len(text.encode("utf-16-le")) // 2
-            attachments[f"{{{offset}, 1}}"] = part["Value"]
-            text += "\ufffc"
-        else:
-            text += str(part)
-    value = {"string": text}
-    if attachments:
-        value["attachmentsByRange"] = attachments
-    return {"Value": value, "WFSerializationType": "WFTextTokenString"}
-
-
-def fields(items: dict) -> dict:
-    return {"WFSerializationType": "WFDictionaryFieldValue", "Value": {
-        "WFDictionaryFieldValueItems": [
-            {"WFItemType": 0, "WFKey": rich(key),
-             "WFValue": value if isinstance(value, dict) else rich(value)}
-            for key, value in items.items()
-        ]}}
-
-
-class Workflow:
-    def __init__(self, direction: str):
-        self.direction = direction
-        self.actions = []
-
-    def uid(self, label: str) -> str:
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"tailblink/alpha6/{self.direction}/{label}")).upper()
-
-    def action(self, kind: str, label: str, **params) -> dict:
-        identifier = kind if kind.startswith("io.") else "is.workflow.actions." + kind
-        params["UUID"] = self.uid(label)
-        self.actions.append({"WFWorkflowActionIdentifier": identifier,
-                             "WFWorkflowActionParameters": params})
-        output_names = {"detect.dictionary": "辭典", "getvalueforkey": "辭典值",
-                        "url": "URL", "downloadurl": "URL內容", "conditional": "如果結果",
-                        "documentpicker.open": "檔案", "getclipboard": "剪貼板",
-                        "text.match": "符合項目"}
-        return attachment({"Type": "ActionOutput", "OutputUUID": params["UUID"],
-                           "OutputName": output_names.get(kind, "文字")})
-
-    def text(self, label, *parts):
-        return self.action("gettext", label, WFTextActionText=rich(*parts))
-
-    def value(self, label, dictionary, key):
-        return self.action("getvalueforkey", label, WFInput=dictionary, WFDictionaryKey=key)
-
-    def match(self, label, value, pattern):
-        return self.action("text.match", label, text=rich(value), WFMatchTextPattern=pattern,
-                           WFMatchTextCaseSensitive=True, ShowWhenRun=False)
-
-    def begin(self, label, value, condition=100):
-        self.action("conditional", label, WFInput={"Type": "Variable", "Variable": value},
-                    WFCondition=condition, WFControlFlowMode=0,
-                    GroupingIdentifier=self.uid(label))
-
-    def otherwise(self, label):
-        self.action("conditional", label + "/else", WFControlFlowMode=1,
-                    GroupingIdentifier=self.uid(label))
-
-    def end(self, label):
-        return self.action("conditional", label + "/end", WFControlFlowMode=2,
-                           GroupingIdentifier=self.uid(label))
-
-    def stop(self, label, *message):
-        self.action("notification", label + "/notice", WFNotificationActionTitle="TailBlink",
-                    WFNotificationActionBody=rich(*message), WFNotificationActionSound=False)
-        self.action("exit", label + "/stop")
-
-    def require(self, label, value, pattern, message=PAIRING_HELP):
-        matches = self.match(label + "/match", value, pattern)
-        self.begin(label, matches, 101)
-        self.stop(label, message)
-        self.end(label)
-
-    def request(self, label, base, token, path, payload=None):
-        url_text = self.text(label + "/address", base, path)
-        url = self.action("url", label + "/url", WFURLActionURL=rich(url_text))
-        params = dict(WFURL=rich(url), WFHTTPMethod="GET", ShowHeaders=True,
-                      WFHTTPHeaders=fields({"Authorization": rich("Bearer ", token)}))
-        if payload is not None:
-            params.update(WFHTTPMethod="POST", WFHTTPBodyType="JSON",
-                          WFJSONValues=fields({"text": rich(payload)}))
-        response = self.action("downloadurl", label + "/request", **params)
-        parsed = self.action("detect.dictionary", label + "/response", WFInput=response)
-        ok = self.value(label + "/ok", parsed, "ok")
-        # 明確轉為布林，用單一 native boolean 條件，false 分支一律停止。
-        boolean = json.loads(json.dumps(ok))
-        boolean["Value"]["Aggrandizements"] = [
-            {"Type": "WFCoercionVariableAggrandizement", "CoercionItemClass": "WFBooleanContentItem"}]
-        self.begin(label + "/success", boolean, 4)
-        self.action("nothing", label + "/continue")
-        self.otherwise(label + "/success")
-        error = self.value(label + "/error", parsed, "error.message")
-        self.begin(label + "/error-message", error)
-        self.stop(label + "/api-error", error)
-        self.otherwise(label + "/error-message")
-        self.stop(label + "/invalid-response", "電腦回應無效。請確認 Tailscale 與 TailBlink 已啟動；若配對失效，請重新掃描 QR 並複製配對資料。")
-        self.end(label + "/error-message")
-        self.end(label + "/success")
-        return parsed
-
-
-def build(direction: str, *, config_path=CONFIG_PATH, base_pattern=BASE_PATTERN,
-          tailscale=True) -> dict:
-    if direction not in ("send", "pull"):
+def build(direction: str, *, hosts_path=HOSTS_PATH, targets=TARGETS) -> dict:
+    if direction not in DIRECTIONS:
         raise ValueError(direction)
-    w = Workflow(direction)
+    w = TailBlinkWorkflow(direction, hosts_path, targets)
     w.action("comment", "about", WFCommentActionText=
-             "TailBlink alpha.6｜傳送／取回純文字。首次使用請先在電腦配對頁複製配對資料。\n"
-             "重新配對：複製新的配對資料再執行。連線錯誤：確認兩台裝置的 Tailscale 與電腦 TailBlink 已啟動。")
-    clip = w.action("getclipboard", "clipboard")
-    clip_text = w.action("detect.text", "clipboard-text", WFInput=clip)
-    pairing = w.match("pairing-candidate", clip_text, PAIRING_PATTERN)
-    w.begin("choose-config", pairing)
-    w.text("new-config", clip_text)
-    w.otherwise("choose-config")
-    config_file = w.action("documentpicker.open", "load-config", WFGetFilePath=config_path,
-                           WFFileErrorIfNotFound=False, WFFileStorageService="iCloud Drive",
-                           WFShowFilePicker=False)
-    w.begin("missing-config", config_file, 101)
-    w.stop("missing-config", PAIRING_HELP)
-    w.end("missing-config")
-    w.action("detect.text", "saved-config-text", WFInput=config_file)
-    config_text = w.end("choose-config")
-    # 語法損壞的舊檔也可先從剪貼簿重新配對，無需手動刪檔。
-    w.require("config-shape", config_text, PAIRING_PATTERN)
-    config = w.action("detect.dictionary", "config", WFInput=config_text)
-    version = w.value("version", config, "version")
-    w.require("version-valid", version, r"\A1\z")
-    base = w.value("base", config, "base_url")
-    w.require("base-valid", base, base_pattern)
-    token = w.value("token", config, "token")
-    w.require("token-valid", token, TOKEN_PATTERN)
-    if tailscale:
-        w.action("io.tailscale.ipn.ios.ConnectIntent", "connect", ShowWhenRun=False,
-                 AppIntentDescriptor={"TeamIdentifier": "W5364U7YZB", "BundleIdentifier": "io.tailscale.ipn.ios",
-                                      "Name": "Tailscale", "AppIntentIdentifier": "ConnectIntent"})
-        w.action("delay", "connect-wait", WFDelayTime=2)
-    w.begin("pair", pairing)
-    w.request("status", base, token, "/status")
-    # Save File 會依輸入的內容型別改副檔名；先明確命名，否則 config.json 會變 config.txt。
-    named_config = w.action("setitemname", "name-config", WFInput=config_text,
-                            WFName="config.json", WFDontIncludeFileExtension=False)
-    w.action("documentpicker.save", "save-config", WFInput=named_config,
-             WFAskWhereToSave=False, WFSaveFileOverwrite=True,
-             WFFileStorageService="iCloud Drive", WFFileDestinationPath=config_path)
-    saved_config = w.action("documentpicker.open", "verify-saved-config", WFGetFilePath=config_path,
-                            WFFileErrorIfNotFound=False, WFShowFilePicker=False)
-    w.begin("save-failed", saved_config, 101)
-    w.stop("save-failed", "無法保存配對設定。請確認 iCloud Drive 已啟用，並允許捷徑存取 Shortcuts 檔案夾後再試。")
-    w.end("save-failed")
-    empty = w.text("clear-pairing", "")
-    w.action("setclipboard", "clear-clipboard", WFInput=empty, WFLocalOnly=True)
+             "TailBlink｜在 iPhone 與電腦之間傳送、取回純文字。\n"
+             "加入電腦：用相機掃描電腦上的 QR，按「加入這台電腦」。\n"
+             "移除電腦：執行「TailBlink：取回」，選清單最後的「移除電腦…」。")
+    content = w.input_text()
+    hosts = w.load("hosts", hosts_path)
+    w.begin("pairing", w.match("is-pairing", content, CREDENTIAL_PATTERN))
+    w.pair(content, hosts)
+    w.end("pairing")
+    w.require("has-hosts", hosts, LINE_PATTERN, ADD_HELP)
     if direction == "send":
-        w.stop("paired", "配對完成。請複製要傳送的文字，或從分享選單再次執行「TailBlink：傳送」。")
-    w.end("pair")
-    if direction == "send":
-        shortcut_input = attachment({"Type": "ExtensionInput"})
-        w.begin("choose-payload", shortcut_input)
-        w.action("detect.text", "shared-text", WFInput=shortcut_input)
-        w.otherwise("choose-payload")
-        w.text("copied-text", clip_text)
-        payload = w.end("choose-payload")
-        # 原生 Text 動作即使內容為空仍可能有一個項目；has no value 無法判斷字串長度。
-        w.require("empty-payload", payload, r"(?s)\A.+\z",
-                  "沒有可傳送的文字。請先複製文字，或從分享選單執行。")
-        credential_payload = w.match("credential-payload", payload, PAIRING_PATTERN)
-        w.begin("reject-credential", credential_payload)
-        w.stop("reject-credential", "這是配對資料，已停止傳送。請回到配對頁複製資料，再直接執行捷徑完成配對。")
-        w.end("reject-credential")
-        response = w.request("transfer", base, token, "/clipboard/text", payload)
+        # 內容為空時「文字」動作仍有一個項目，不能用「沒有任何值」判斷。
+        w.require("has-content", content, r"(?s)\A.", "沒有可傳送的文字。請先複製文字，或從分享選單執行。")
+        name, base, token, invalid = w.host(w.select("select", hosts, "要傳到哪一台？"))
+        w.request("transfer", base, "/clipboard/text", invalid=invalid, token=token, body={"text": content})
+        w.notify("done", "已傳到「", name, "」")
     else:
-        response = w.request("transfer", base, token, "/clipboard/text")
-        received = w.value("received-text", response, "text")
-        w.begin("empty-result", received, 101)
-        w.stop("empty-result", "電腦剪貼簿沒有文字。")
-        w.end("empty-result")
-        w.action("setclipboard", "received-clipboard", WFInput=received, WFLocalOnly=True)
-    device = w.value("device-name", response, "device_name")
-    w.action("notification", "success", WFNotificationActionTitle="TailBlink",
-             WFNotificationActionBody=rich("已傳到「" if direction == "send" else "已從「", device,
-                                           "」" if direction == "send" else "」取回"),
-             WFNotificationActionSound=False)
+        name, base, token, invalid = w.host(
+            w.select("select", hosts, "要從哪一台取回？", REMOVE_OPTION, w.remove_host(hosts)))
+        response = w.request("transfer", base, "/clipboard/text", invalid=invalid, token=token)
+        received = w.value("received", response, "text")
+        w.require("has-text", received, r"(?s)\A.", "電腦剪貼簿沒有文字。")
+        w.set_clipboard("set-clipboard", received)
+        w.notify("done", "已從「", name, "」取回")
     return {
-        "WFWorkflowName": "TailBlink：傳送" if direction == "send" else "TailBlink：取回",
+        "WFWorkflowName": NAMES[direction],
         "WFWorkflowClientVersion": "3036.0.4.2", "WFWorkflowMinimumClientVersion": 1106,
         "WFWorkflowMinimumClientVersionString": "1106",
         "WFWorkflowIcon": {"WFWorkflowIconStartColor": 431817727, "WFWorkflowIconGlyphNumber": 61440},
         "WFWorkflowActions": w.actions,
         "WFWorkflowInputContentItemClasses": ["WFStringContentItem", "WFURLContentItem"],
         "WFWorkflowTypes": ["ActionExtension"] if direction == "send" else [],
-        "WFWorkflowHasShortcutInputVariables": direction == "send",
+        "WFWorkflowHasShortcutInputVariables": True,
         "WFWorkflowImportQuestions": [], "WFQuickActionSurfaces": [],
         "WFWorkflowOutputContentItemClasses": [], "WFWorkflowHasOutputFallback": False,
     }
@@ -227,7 +179,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT.parent / "build" / "shortcuts")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    for direction in ("send", "pull"):
+    for direction in DIRECTIONS:
         path = args.output / f"TailBlink-{direction.title()}-unsigned.shortcut"
         path.write_bytes(plistlib.dumps(build(direction), fmt=plistlib.FMT_BINARY, sort_keys=True))
         print(path)
