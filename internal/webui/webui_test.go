@@ -11,51 +11,70 @@ import (
 	"github.com/kuanfu0430/tailblink/internal/pairing"
 )
 
-func newSession(t *testing.T) (*pairing.Manager, pairing.Session) {
+func newInvite(t *testing.T) (http.Handler, pairing.Invite) {
 	t.Helper()
 	manager := pairing.NewManager()
-	session, err := manager.Create(pairing.Data{
-		Version: 1, BaseURL: "https://work.example.ts.net/tailblink/v1", Token: "top-secret-token",
-		DeviceName: "工作電腦", TailscaleDevice: "work",
-	})
+	invite, err := manager.Create("https://work.example.ts.net/tailblink/v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return manager, session
+	return NewPublicHandler(manager, ShortcutAssets{Send: []byte("send"), Pull: []byte("pull")}, func() string { return "工作電腦" }), invite
 }
 
-func TestPairingPageHeadersAndPayload(t *testing.T) {
-	manager, session := newSession(t)
-	handler := NewPublicHandler(manager, ShortcutAssets{Send: []byte("send"), Pull: []byte("pull")})
+func TestPairingPageHeadersAndActions(t *testing.T) {
+	handler, invite := newInvite(t)
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/setup/"+session.Nonce, nil))
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/setup/"+invite.Ticket, nil))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
-	for _, header := range []string{"Cache-Control", "Content-Security-Policy", "Referrer-Policy"} {
-		if recorder.Header().Get(header) == "" {
-			t.Fatalf("缺少 %s", header)
+	if !strings.Contains(recorder.Header().Get("Cache-Control"), "no-store") || recorder.Header().Get("Referrer-Policy") != "no-referrer" ||
+		!strings.Contains(recorder.Header().Get("Content-Security-Policy"), "form-action 'none'") {
+		t.Fatalf("配對頁 header 錯誤：%v", recorder.Header())
+	}
+	page := recorder.Body.String()
+	// 主要動作必須排在安裝捷徑之前。
+	last := -1
+	for _, part := range []string{
+		"工作電腦", `class="button primary" href="shortcuts://run-shortcut?`, ">加入這台電腦</a>", ">複製配對資料</button>",
+		"第一次使用，或從舊版升級才需要", invite.Ticket + "/TailBlink-Send.shortcut", invite.Ticket + "/TailBlink-Pull.shortcut", "請勿從尚未更新的電腦重裝捷徑",
+	} {
+		at := strings.Index(page, part)
+		if at <= last {
+			t.Fatalf("配對頁缺少或順序錯誤：%q", part)
+		}
+		last = at
+	}
+	if strings.Contains(page, "#ZgotmplZ") || strings.Contains(page, "Cloudflare") {
+		t.Fatal("配對頁內容錯誤")
+	}
+}
+
+func TestTemporaryPairingPageUsesSameShortcuts(t *testing.T) {
+	invite, err := pairing.NewInvite(pairing.TransportCloudflare, "https://fixture.trycloudflare.com/v1", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	RenderPairingPage(recorder, PairingPage{DeviceName: "<b>pc</b>", Invite: invite, ShortcutDir: "/shortcuts", AssetsReady: true})
+	page := recorder.Body.String()
+	for _, part := range []string{`href="/shortcuts/TailBlink-Send.shortcut"`, `href="/shortcuts/TailBlink-Pull.shortcut"`, "重新掃碼加入", "&lt;b&gt;pc&lt;/b&gt;"} {
+		if !strings.Contains(page, part) {
+			t.Fatalf("缺少 %q", part)
 		}
 	}
-	if strings.Contains(recorder.Body.String(), "top-secret-token") {
-		t.Fatal("配對資料應編碼後再嵌入 HTML，避免直接洩漏至 DOM 文字")
-	}
-	if !strings.Contains(recorder.Body.String(), `id="payload"`) {
-		t.Fatal("配對頁缺少 payload")
-	}
-	if !strings.Contains(recorder.Body.String(), session.Nonce+"/TailBlink-Send.shortcut") {
-		t.Fatal("捷徑下載連結必須保留目前 nonce")
+	if strings.Contains(page, "簡易") {
+		t.Fatal("不應再引導安裝簡易連線專用捷徑")
 	}
 }
 
 func TestExpiredAndShortcutDownload(t *testing.T) {
-	manager, session := newSession(t)
-	handler := NewPublicHandler(manager, ShortcutAssets{Send: []byte("send"), Pull: []byte("pull")})
+	handler, invite := newInvite(t)
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/setup/not-found", nil))
 	if recorder.Code != http.StatusNotFound || strings.Contains(recorder.Body.String(), "not-found") {
-		t.Fatalf("未知 nonce 回應不正確: %d %s", recorder.Code, recorder.Body.String())
+		t.Fatalf("未知票券回應不正確: %d %s", recorder.Code, recorder.Body.String())
 	}
 
 	for _, test := range []struct{ route, filename, body string }{
@@ -63,7 +82,7 @@ func TestExpiredAndShortcutDownload(t *testing.T) {
 		{"TailBlink-Pull.shortcut", "TailBlink：取回.shortcut", "pull"},
 	} {
 		recorder = httptest.NewRecorder()
-		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/setup/"+session.Nonce+"/"+test.route, nil))
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/setup/"+invite.Ticket+"/"+test.route, nil))
 		if recorder.Code != http.StatusOK || recorder.Body.String() != test.body || recorder.Header().Get("Cache-Control") == "" {
 			t.Fatalf("捷徑下載不正確: %d %q", recorder.Code, recorder.Body.String())
 		}

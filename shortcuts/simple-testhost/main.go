@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/kuanfu0430/tailblink/internal/clipboard"
@@ -22,7 +23,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	memory := clipboard.NewMemory()
-	service := simple.New("合成測試電腦", memory)
+	service := simple.New("h_"+strings.Repeat("0", 32), "合成測試電腦", memory)
 	defer service.Close()
 	start, cancel := context.WithTimeout(ctx, 120*time.Second)
 	err := service.Start(start)

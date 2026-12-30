@@ -29,7 +29,7 @@ func testServer(t *testing.T, backend clipboard.Backend, logger *slog.Logger, li
 	}
 	return New(Options{
 		Config: staticConfig{config.Config{
-			Version:         1,
+			Version:         config.CurrentVersion,
 			DeviceName:      "工作電腦",
 			TailscaleDevice: "work-pc",
 			PairingToken:    token,
@@ -62,7 +62,7 @@ func tokenFromHandler(t *testing.T) (http.Handler, string, *clipboard.Memory) {
 	}
 	memory := clipboard.NewMemory()
 	handler := New(Options{
-		Config:    staticConfig{config.Config{Version: 1, DeviceName: "工作電腦", TailscaleDevice: "work-pc", PairingToken: token}},
+		Config:    staticConfig{config.Config{Version: config.CurrentVersion, DeviceName: "工作電腦", TailscaleDevice: "work-pc", PairingToken: token}},
 		Clipboard: memory,
 	}).Handler()
 	return handler, token, memory
@@ -74,6 +74,30 @@ func TestHealthDoesNotTouchClipboard(t *testing.T) {
 	recorder := request(t, handler, http.MethodGet, "/v1/health", "", "")
 	if recorder.Code != http.StatusOK || backend.calls != 0 {
 		t.Fatalf("health status=%d clipboard calls=%d", recorder.Code, backend.calls)
+	}
+}
+
+func TestDeviceNameIsSanitizedInEveryResponse(t *testing.T) {
+	token, _ := config.GenerateToken()
+	cfg := config.Config{Version: config.CurrentVersion, DeviceID: "h_0123456789abcdef0123456789abcdef", DeviceName: "工作\"}\\\n電腦", PairingToken: token}
+	handler := New(Options{Config: staticConfig{cfg}, Clipboard: clipboard.NewMemory()}).Handler()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/v1/status", ""},
+		{http.MethodGet, "/v1/clipboard/text", ""},
+		{http.MethodPost, "/v1/clipboard/text", `{"text":"x"}`},
+		{http.MethodGet, "/v1/clipboard/text", ""},
+	} {
+		w := request(t, handler, tc.method, tc.path, token, tc.body)
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got["device_name"] != "工作}電腦" {
+			t.Fatalf("%s %s：%v %v", tc.method, tc.path, got, err)
+		}
+		if tc.path == "/v1/status" && got["device_id"] != cfg.DeviceID {
+			t.Fatalf("status 缺少 device_id：%v", got)
+		}
+	}
+	if w := request(t, handler, http.MethodGet, "/v1/health", "", ""); strings.Contains(w.Body.String(), "device_id") || strings.Contains(w.Body.String(), cfg.DeviceID) {
+		t.Fatalf("公開 health 洩漏 device_id：%s", w.Body.String())
 	}
 }
 
@@ -159,7 +183,7 @@ func TestRateLimitAndLogRedaction(t *testing.T) {
 	}
 	secret := "不應出現在日誌的文字"
 	handler := New(Options{
-		Config:    staticConfig{config.Config{Version: 1, DeviceName: "pc", PairingToken: token}},
+		Config:    staticConfig{config.Config{Version: config.CurrentVersion, DeviceName: "pc", PairingToken: token}},
 		Clipboard: clipboard.NewMemory(),
 		Logger:    logger,
 		RateLimit: 1,
@@ -198,7 +222,7 @@ func handlerWithBackend(t *testing.T, backend clipboard.Backend) (http.Handler, 
 		t.Fatal(err)
 	}
 	return New(Options{
-		Config:    staticConfig{config.Config{Version: 1, DeviceName: "pc", PairingToken: token}},
+		Config:    staticConfig{config.Config{Version: config.CurrentVersion, DeviceName: "pc", PairingToken: token}},
 		Clipboard: backend,
 		RateLimit: 100,
 	}).Handler(), token

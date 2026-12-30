@@ -3,9 +3,7 @@ package simple
 
 import (
 	"bytes"
-
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,18 +17,12 @@ import (
 	"github.com/kuanfu0430/tailblink/internal/api"
 	"github.com/kuanfu0430/tailblink/internal/clipboard"
 	"github.com/kuanfu0430/tailblink/internal/config"
+	"github.com/kuanfu0430/tailblink/internal/pairing"
 	"github.com/kuanfu0430/tailblink/internal/tunnel"
 )
 
-type Pairing struct {
-	Version   int       `json:"version"`
-	Transport string    `json:"transport"`
-	BaseURL   string    `json:"base_url"`
-	Ticket    string    `json:"ticket"`
-	ExpiresAt time.Time `json:"-"`
-}
-
-func (p Pairing) URL() string { return strings.TrimSuffix(p.BaseURL, "/v1") + "/setup/" + p.Ticket }
+// inviteLifetime 是臨時隧道配對頁與票券共用的效期。
+const inviteLifetime = 5 * time.Minute
 
 type runtime struct {
 	server *http.Server
@@ -40,35 +32,40 @@ type runtime struct {
 func (r *runtime) Close() { _ = r.server.Close(); r.wire.Close() }
 
 type Service struct {
-	lifecycle                         sync.Mutex
-	mu                                sync.Mutex
-	deviceName                        string
-	backend                           clipboard.Backend
-	active, ready, paired             bool
-	host, session, credential, ticket string
-	expires                           time.Time
-	attempts                          int
-	attemptWindow                     time.Time
-	runtime                           *runtime
-	now                               func() time.Time
-	start                             tunnel.Starter
-	api                               http.Handler
+	lifecycle                 sync.Mutex
+	mu                        sync.Mutex
+	deviceID, deviceName      string
+	backend                   clipboard.Backend
+	active, ready, paired     bool
+	host, session, credential string
+	invite                    pairing.Invite
+	runtime                   *runtime
+	now                       func() time.Time
+	start                     tunnel.Starter
+	api, pair                 http.Handler
 }
 
 type fixedConfig struct{ config.Config }
 
 func (f fixedConfig) Snapshot() config.Config { return f.Config }
-func New(device string, backend clipboard.Backend) *Service {
-	return &Service{deviceName: device, backend: backend, now: time.Now, start: tunnel.Start}
+
+// New 的 deviceID 與 deviceName 來自桌面持久設定；隧道重建後不變，手機才能更新同一筆電腦。
+func New(deviceID, deviceName string, backend clipboard.Backend) *Service {
+	s := &Service{deviceID: deviceID, deviceName: deviceName, backend: backend, now: time.Now, start: tunnel.Start}
+	s.pair = api.NewPairHandler(s.redeemLocked)
+	return s
+}
+func (s *Service) configLocked() config.Config {
+	return config.Config{Version: config.CurrentVersion, DeviceID: s.deviceID, DeviceName: s.deviceName, PairingToken: s.credential}
 }
 func (s *Service) setCredentialLocked(token string) {
 	s.credential = token
-	s.api = api.New(api.Options{Config: fixedConfig{config.Config{Version: 1, DeviceName: s.deviceName, PairingToken: token}}, Clipboard: s.backend}).Handler()
+	s.api = api.New(api.Options{Config: fixedConfig{s.configLocked()}, Clipboard: s.backend}).Handler()
 }
 func (s *Service) Snapshot() config.Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return config.Config{Version: 1, DeviceName: s.deviceName, PairingToken: s.credential}
+	return s.configLocked()
 }
 func (s *Service) SetActive(active bool) { s.mu.Lock(); s.active = active; s.mu.Unlock() }
 func (s *Service) Paired() bool          { s.mu.Lock(); defer s.mu.Unlock(); return s.ready && s.paired }
@@ -76,21 +73,20 @@ func (s *Service) Ready() bool           { s.mu.Lock(); defer s.mu.Unlock(); ret
 func (s *Service) PairingPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ready && s.ticket != "" && s.now().Before(s.expires)
+	return s.ready && s.invite.Valid(s.now())
 }
-func (s *Service) NewPairing() (Pairing, error) {
+func (s *Service) NewPairing() (pairing.Invite, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.ready || s.runtime == nil {
-		return Pairing{}, errors.New("臨時隧道尚未就緒，請按重新連接")
+		return pairing.Invite{}, errors.New("臨時隧道尚未就緒，請按重新連接")
 	}
-	ticket, err := config.GenerateToken()
+	invite, err := pairing.NewInvite(pairing.TransportCloudflare, "https://"+s.host+"/v1", s.now().Add(inviteLifetime))
 	if err != nil {
-		return Pairing{}, err
+		return pairing.Invite{}, err
 	}
-	s.ticket = ticket
-	s.expires = s.now().Add(5 * time.Minute)
-	return Pairing{1, "cloudflare", "https://" + s.host + "/v1", ticket, s.expires}, nil
+	s.invite = invite
+	return invite, nil
 }
 func (s *Service) Revoke() error {
 	token, err := config.GenerateToken()
@@ -101,18 +97,16 @@ func (s *Service) Revoke() error {
 	defer s.mu.Unlock()
 	s.setCredentialLocked(token)
 	s.paired = false
-	s.ticket = ""
-	s.expires = time.Time{}
+	s.invite = pairing.Invite{}
 	return nil
 }
 func (s *Service) clearLocked() {
 	s.ready = false
 	s.paired = false
 	s.credential = ""
-	s.ticket = ""
+	s.invite = pairing.Invite{}
 	s.host = ""
 	s.session = ""
-	s.expires = time.Time{}
 }
 func (s *Service) Start(ctx context.Context) error {
 	s.lifecycle.Lock()
@@ -347,12 +341,12 @@ func (s *Service) serveBuffered(w http.ResponseWriter, r *http.Request) {
 		s.pageLocked(w, r)
 		return
 	}
-	if len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Sec-Fetch-Site")) != 0 {
-		simpleError(w, 403, "請使用簡易捷徑操作")
+	if api.FromBrowser(r) {
+		simpleError(w, 403, "請使用 TailBlink 捷徑操作")
 		return
 	}
 	if r.URL.Path == "/v1/pair" {
-		s.pairLocked(w, r)
+		s.pair.ServeHTTP(w, r)
 		return
 	}
 	if r.URL.Path != "/v1/status" && r.URL.Path != "/v1/clipboard/text" {
@@ -365,47 +359,19 @@ func (s *Service) serveBuffered(w http.ResponseWriter, r *http.Request) {
 	}
 	s.api.ServeHTTP(w, r)
 }
-func (s *Service) pairLocked(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		simpleError(w, 405, "此操作只接受 POST")
-		return
-	}
-	if s.now().Sub(s.attemptWindow) >= time.Minute {
-		s.attemptWindow = s.now()
-		s.attempts = 0
-	}
-	s.attempts++
-	if s.attempts > 30 {
-		simpleError(w, 429, "配對嘗試太頻繁，請稍後再試")
-		return
-	}
-	var input struct {
-		Version json.Number `json:"version"`
-		Ticket  string      `json:"ticket"`
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil {
-		simpleError(w, 400, "配對資料無效")
-		return
-	}
-	var extra any
-	if decoder.Decode(&extra) != io.EOF || input.Version.String() != "1" {
-		simpleError(w, 400, "配對版本不相容")
-		return
-	}
-	if s.ticket == "" || !s.now().Before(s.expires) || len(input.Ticket) != len(s.ticket) || subtle.ConstantTimeCompare([]byte(input.Ticket), []byte(s.ticket)) != 1 {
-		simpleError(w, 401, "配對已失效，請在電腦重新顯示 QR")
-		return
+
+// redeemLocked 由 pair handler 在持有狀態鎖時呼叫；成功後新 token 取代舊手機的憑證。
+func (s *Service) redeemLocked(ticket string) (pairing.Invite, config.Config, error) {
+	if !s.invite.Accepts(ticket, s.now()) {
+		return pairing.Invite{}, config.Config{}, pairing.ErrInvalidTicket
 	}
 	token, err := config.GenerateToken()
 	if err != nil {
-		simpleError(w, 500, "無法建立配對")
-		return
+		return pairing.Invite{}, config.Config{}, err
 	}
+	invite := s.invite
 	s.setCredentialLocked(token)
 	s.paired = true
-	s.ticket = ""
-	s.expires = time.Time{}
-	simpleJSON(w, 200, map[string]any{"ok": true, "version": 1, "transport": "cloudflare", "base_url": "https://" + s.host + "/v1", "token": token, "device_name": s.deviceName})
+	s.invite = pairing.Invite{}
+	return invite, s.configLocked(), nil
 }
