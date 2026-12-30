@@ -1,52 +1,82 @@
 package pairing
 
 import (
-	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/kuanfu0430/tailblink/internal/config"
 )
 
-func validData() Data {
-	return Data{
-		Version:         1,
-		BaseURL:         "https://work-pc.example.ts.net/tailblink/v1",
-		Token:           "secret",
-		DeviceName:      "工作電腦",
-		TailscaleDevice: "work-pc",
-	}
-}
+const testBaseURL = "https://work-pc.example.ts.net/tailblink/v1"
 
-func TestSessionEntropyAndExpiry(t *testing.T) {
-	m := NewManager()
-	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
-	m.now = func() time.Time { return now }
-	session, err := m.Create(validData())
+func TestInviteFormatAndURL(t *testing.T) {
+	invite, err := NewManager().Create(testBaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(session.Nonce)
-	if err != nil || len(raw) != 24 {
-		t.Fatalf("nonce 必須有 192-bit，得到 %d bytes", len(raw))
+	if len(invite.Ticket) != 43 || !config.ValidToken(invite.Ticket) {
+		t.Fatalf("票券必須是 256-bit base64url：%q", invite.Ticket)
 	}
-	if _, ok := m.Get(session.Nonce); !ok {
-		t.Fatal("有效 session 應可讀取")
+	if invite.SetupURL() != "https://work-pc.example.ts.net/tailblink/setup/"+invite.Ticket {
+		t.Fatalf("配對頁網址錯誤：%s", invite.SetupURL())
 	}
-	now = now.Add(SessionLifetime + time.Second)
-	if _, ok := m.Get(session.Nonce); ok {
-		t.Fatal("過期 session 不應可讀取")
+	data, _ := json.Marshal(invite)
+	want := `{"version":2,"transport":"tailscale","base_url":"` + testBaseURL + `","ticket":"` + invite.Ticket + `"}`
+	if string(data) != want {
+		t.Fatalf("配對資料=%s", data)
+	}
+}
+
+func TestTicketIsSingleUseAndExpires(t *testing.T) {
+	m := NewManager()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	first, _ := m.Create(testBaseURL)
+	second, _ := m.Create(testBaseURL)
+
+	if got, err := m.Redeem(first.Ticket); err != nil || got != first {
+		t.Fatalf("有效票券應可兌換：%v %v", got, err)
+	}
+	if _, err := m.Redeem(first.Ticket); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatal("票券不得重複兌換")
+	}
+	if _, used, ok := m.Get(first.Ticket); !used || !ok {
+		t.Fatal("已使用的邀請應保留到過期，供頁面下載捷徑")
+	}
+	if _, used, ok := m.Get(second.Ticket); used || !ok {
+		t.Fatal("新 QR 不應影響另一張未使用的票券")
+	}
+
+	now = now.Add(Lifetime)
+	if _, err := m.Redeem(second.Ticket); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatal("到期票券不得兌換")
+	}
+	if _, _, ok := m.Get(second.Ticket); ok {
+		t.Fatal("到期邀請不應可讀取")
+	}
+	third, _ := m.Create(testBaseURL)
+	if len(m.issued) != 1 {
+		t.Fatalf("過期邀請未清除：%d", len(m.issued))
+	}
+	m.Clear()
+	if _, err := m.Redeem(third.Ticket); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatal("清除後票券仍可用")
+	}
+	if _, err := m.Redeem(""); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatal("空票券不得兌換")
 	}
 }
 
 func TestRejectUnsafeBaseURL(t *testing.T) {
-	data := validData()
 	for _, rawURL := range []string{
 		"http://work-pc.example.ts.net/tailblink/v1",
 		"https://example.com/tailblink/v1",
 		"https://work-pc.example.ts.net/other",
 		"https://work-pc.example.ts.net/tailblink/v1?token=x",
 	} {
-		data.BaseURL = rawURL
-		if err := ValidateData(data); err == nil {
+		if _, err := NewManager().Create(rawURL); !errors.Is(err, ErrInvalidBaseURL) {
 			t.Fatalf("應拒絕 %s", rawURL)
 		}
 	}

@@ -48,13 +48,14 @@ type Agent struct {
 	shortcuts      webui.ShortcutAssets
 	logger         *slog.Logger
 	pairing        *pairing.Manager
+	pairMu         sync.Mutex // 讓票券兌換與撤銷憑證互斥
 	dashboard      *webui.DashboardHost
 	handler        http.Handler
 	stop           chan struct{}
 	stopOnce       sync.Once
 	modeMu         sync.Mutex
 	simple         *simple.Service
-	simplePairing  simple.Pairing
+	simplePairing  pairing.Invite
 	prepareTailnet func(context.Context) error
 }
 
@@ -80,7 +81,7 @@ func New(options Options) (*Agent, error) {
 	}
 
 	mux := http.NewServeMux()
-	publicSetup := webui.NewPublicHandler(manager, options.Shortcuts)
+	publicSetup := webui.NewPublicHandler(manager, options.Shortcuts, func() string { return agent.store.Snapshot().PublicName() })
 	mux.Handle("/setup/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if agent.store.Snapshot().Mode() != "tailscale" {
 			http.NotFound(w, r)
@@ -93,18 +94,35 @@ func New(options Options) (*Agent, error) {
 	apiHandler := api.New(api.Options{
 		Config: options.Store, Clipboard: agent.clipboard, Logger: logger,
 	}).Handler()
-	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/health" && agent.store.Snapshot().Mode() != "tailscale" {
-			writeControlError(w, http.StatusForbidden, "目前未啟用 Tailscale 入口。")
-			return
-		}
-		apiHandler.ServeHTTP(w, r)
-	}))
+	mux.Handle("/v1/health", apiHandler)
+	mux.Handle("/v1/pair", agent.tailscaleOnly(api.NewPairHandler(agent.redeemPairing)))
+	mux.Handle("/", agent.tailscaleOnly(apiHandler))
 	agent.handler = mux
 	return agent, nil
 }
 
 func (a *Agent) Handler() http.Handler { return a.handler }
+
+func (a *Agent) tailscaleOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.store.Snapshot().Mode() != "tailscale" {
+			writeControlError(w, http.StatusForbidden, "目前未啟用 Tailscale 入口。")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// redeemPairing 以票券換取既有的持久 token；不輪替，因此不影響已配對的其他裝置。
+func (a *Agent) redeemPairing(ticket string) (pairing.Invite, config.Config, error) {
+	a.pairMu.Lock()
+	defer a.pairMu.Unlock()
+	invite, err := a.pairing.Redeem(ticket)
+	if err != nil {
+		return pairing.Invite{}, config.Config{}, err
+	}
+	return invite, a.store.Snapshot(), nil
+}
 
 func (a *Agent) Run(ctx context.Context, address string) error {
 	if address == "" {
@@ -210,35 +228,42 @@ func (a *Agent) dashboardData(ctx context.Context, rotate bool) (webui.Dashboard
 	if tailscaleDevice == "" {
 		tailscaleDevice = strings.Split(status.Self.DNSName, ".")[0]
 	}
-	if err := a.store.Update(func(cfg *config.Config) error {
-		cfg.TailscaleDevice = tailscaleDevice
-		if rotate {
-			return cfg.RotateToken()
-		}
-		return nil
-	}); err != nil {
+	if err := a.updateTailnet(tailscaleDevice, rotate); err != nil {
 		return webui.DashboardData{}, err
 	}
-	cfg := a.store.Snapshot()
-	session, err := a.pairing.Create(pairing.Data{
-		Version: 1, BaseURL: tailscale.BaseURL(status), Token: cfg.PairingToken,
-		DeviceName: cfg.DeviceName, TailscaleDevice: cfg.TailscaleDevice,
-	})
+	invite, err := a.pairing.Create(tailscale.BaseURL(status))
 	if err != nil {
 		return webui.DashboardData{}, err
 	}
-	pairingURL := strings.TrimSuffix(tailscale.BaseURL(status), "/v1") + "/setup/" + session.Nonce
 	return webui.DashboardData{
-		DeviceName: cfg.DeviceName, DNSName: status.Self.DNSName, PairingURL: pairingURL,
-		ExpiresAt: session.ExpiresAt, ClipboardAvailable: a.clipboard.Available(ctx) == nil,
+		DeviceName: a.store.Snapshot().PublicName(), DNSName: status.Self.DNSName, PairingURL: invite.SetupURL(),
+		ExpiresAt: invite.ExpiresAt, ClipboardAvailable: a.clipboard.Available(ctx) == nil,
 		ShortcutsReady: a.shortcuts.Ready(),
 		Mode:           "tailscale", Configure: a.configureConnection,
 	}, nil
 }
 
+// updateTailnet 更新裝置名稱，並可撤銷既有配對。撤銷時一併作廢未使用的票券，
+// 否則先前流出的 QR 仍能換到新 token。
+func (a *Agent) updateTailnet(device string, rotate bool) error {
+	a.pairMu.Lock()
+	defer a.pairMu.Unlock()
+	err := a.store.Update(func(cfg *config.Config) error {
+		cfg.TailscaleDevice = device
+		if rotate {
+			return cfg.RotateToken()
+		}
+		return nil
+	})
+	if err == nil && rotate {
+		a.pairing.Clear()
+	}
+	return err
+}
+
 func (a *Agent) connectionData() webui.DashboardData {
 	cfg := a.store.Snapshot()
-	data := webui.DashboardData{DeviceName: cfg.DeviceName, Mode: cfg.Mode(), Configure: a.configureConnection}
+	data := webui.DashboardData{DeviceName: cfg.PublicName(), Mode: cfg.Mode(), Configure: a.configureConnection}
 	if !a.modeMu.TryLock() {
 		data.ConnectionMessage = "正在啟動連線，請稍候重新開啟此頁。"
 		return data
@@ -250,8 +275,8 @@ func (a *Agent) connectionData() webui.DashboardData {
 			data.ConnectionMessage = "臨時隧道尚未就緒或已結束，請按重新連接並掃描新 QR。"
 		}
 	}
-	if a.simplePairing.Ticket != "" && a.simple != nil && a.simple.PairingPending() && time.Now().Before(a.simplePairing.ExpiresAt) {
-		data.PairingURL, data.ExpiresAt = a.simplePairing.URL(), a.simplePairing.ExpiresAt
+	if a.simple != nil && a.simple.PairingPending() && a.simplePairing.Valid(time.Now()) {
+		data.PairingURL, data.ExpiresAt = a.simplePairing.SetupURL(), a.simplePairing.ExpiresAt
 	}
 	return data
 }
@@ -282,13 +307,13 @@ func (a *Agent) configureConnection(ctx context.Context, action string) error {
 		if a.simple != nil {
 			a.simple.Close()
 		}
-		a.simplePairing = simple.Pairing{}
+		a.simplePairing = pairing.Invite{}
 	case "simple", "pair":
 		ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
 		if a.simple == nil {
 			cfg := a.store.Snapshot()
-			a.simple = simple.New(cfg.DeviceName, a.clipboard)
+			a.simple = simple.New(cfg.DeviceID, cfg.DeviceName, a.clipboard)
 		}
 		if err := a.simple.Start(ctx); err != nil {
 			return err
@@ -301,11 +326,11 @@ func (a *Agent) configureConnection(ctx context.Context, action string) error {
 		}
 		a.simple.SetActive(true)
 		if action == "pair" || (!a.simple.Paired() && !a.simple.PairingPending()) {
-			pairing, err := a.simple.NewPairing()
+			invite, err := a.simple.NewPairing()
 			if err != nil {
 				return err
 			}
-			a.simplePairing = pairing
+			a.simplePairing = invite
 		}
 	case "revoke":
 		if a.simple != nil {
@@ -313,7 +338,7 @@ func (a *Agent) configureConnection(ctx context.Context, action string) error {
 				return err
 			}
 		}
-		a.simplePairing = simple.Pairing{}
+		a.simplePairing = pairing.Invite{}
 	default:
 		return errors.New("不支援的連線操作")
 	}
@@ -326,6 +351,7 @@ func (a *Agent) localControl(r *http.Request) bool {
 }
 
 func writeControlError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
