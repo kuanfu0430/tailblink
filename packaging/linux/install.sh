@@ -88,4 +88,4 @@ curl --silent --fail --max-time 1 "http://127.0.0.1:${agent_port}/v1/health" >/d
 
 
 "${binary_target}" open || fail "Agent 已安裝，但無法開啟本機設定頁。請執行 ${binary_target} open。"
-printf '\nTailBlink 已安裝。請在設定頁選擇連線方式；簡易連線請用 iPhone 相機掃 QR，安裝簡易捷徑後按「連接並取回」。\n'
+printf '\nTailBlink 已安裝。請在設定頁選擇連線方式，再用 iPhone 相機掃 QR，按「加入這台電腦」。\n'
