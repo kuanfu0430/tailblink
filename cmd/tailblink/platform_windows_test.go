@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,32 @@ func TestNewInstallationDoesNotRequireTailscale(t *testing.T) {
 	}
 	if !reflect.DeepEqual(calls, []string{"autostart", "agent", "open-settings"}) {
 		t.Fatal(calls)
+	}
+}
+
+func TestInstallerModeQueryDoesNotWriteConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", root)
+	query := defaultWindowsInstaller().skipTailscale
+	path := filepath.Join(root, "TailBlink", "config.json")
+	if skip, err := query(); err != nil || !skip {
+		t.Fatalf("新安裝應略過 Tailscale：%v %v", skip, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("查詢不得建立設定")
+	}
+	old := `{"version":1,"device_name":"pc","pairing_token":"` + strings.Repeat("A", 43) + `"}`
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if skip, err := query(); err != nil || skip {
+		t.Fatalf("version 1 預設使用 Tailscale：%v %v", skip, err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != old {
+		t.Fatal("查詢不得升級設定")
 	}
 }
 

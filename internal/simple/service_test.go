@@ -1,11 +1,13 @@
 package simple
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"github.com/kuanfu0430/tailblink/internal/tunnel"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +19,10 @@ import (
 
 	"github.com/kuanfu0430/tailblink/internal/clipboard"
 	"github.com/kuanfu0430/tailblink/internal/config"
+	shortcutassets "github.com/kuanfu0430/tailblink/shortcuts"
 )
+
+const testDeviceID = "h_0123456789abcdef0123456789abcdef"
 
 type fakeTunnel struct{ done chan struct{} }
 
@@ -32,7 +37,7 @@ func (f *fakeTunnel) Close() {
 }
 func testService(t *testing.T) *Service {
 	t.Helper()
-	s := New("測試電腦", clipboard.NewMemory())
+	s := New(testDeviceID, "測試\"電腦", clipboard.NewMemory())
 	s.active = true
 	s.ready = true
 	s.host = "fixture.trycloudflare.com"
@@ -61,22 +66,36 @@ func pair(t *testing.T, s *Service) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := `{"version":"1","ticket":"` + p.Ticket + `"}`
+	body := `{"version":"2","ticket":"` + p.Ticket + `"}`
 	w := simpleRequest(s, "/v1/pair", "", body)
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	var result struct {
-		Token string `json:"token"`
+	var result map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
 	}
-	json.Unmarshal(w.Body.Bytes(), &result)
-	if !config.ValidToken(result.Token) {
+	token, _ := result["token"].(string)
+	if !config.ValidToken(token) {
 		t.Fatal("無效 token")
+	}
+	want := map[string]any{
+		"ok": true, "version": float64(2), "transport": "cloudflare", "base_url": "https://fixture.trycloudflare.com/v1",
+		"device_id": testDeviceID, "device_name": s.configLocked().PublicName(), "token": token,
+	}
+	if !maps.Equal(result, want) {
+		t.Fatalf("回應格式不符：%v", result)
+	}
+	if status := simpleRequest(s, "/v1/status", token, ""); !strings.Contains(status.Body.String(), testDeviceID) {
+		t.Fatal("status 缺少 device_id")
+	}
+	if health := simpleRequest(s, "/v1/health", "", ""); health.Code != 200 || strings.Contains(health.Body.String(), "device_id") || strings.Contains(health.Body.String(), testDeviceID) {
+		t.Fatal("公開 health 洩漏 device_id")
 	}
 	if simpleRequest(s, "/v1/pair", "", body).Code != 401 {
 		t.Fatal("票券重放")
 	}
-	return result.Token
+	return token
 }
 func TestPairingTransferRevocationAndIsolation(t *testing.T) {
 	s := testService(t)
@@ -135,7 +154,7 @@ func TestPairingTransferRevocationAndIsolation(t *testing.T) {
 func TestTicketAtomicExpiryAndLimit(t *testing.T) {
 	s := testService(t)
 	p, _ := s.NewPairing()
-	body := `{"version":1,"ticket":"` + p.Ticket + `"}`
+	body := `{"version":2,"ticket":"` + p.Ticket + `"}`
 	var successes atomic.Int32
 	var wg sync.WaitGroup
 	for range 8 {
@@ -152,8 +171,8 @@ func TestTicketAtomicExpiryAndLimit(t *testing.T) {
 		t.Fatal("票券非原子")
 	}
 	p, _ = s.NewPairing()
-	s.expires = s.now().Add(-time.Second)
-	if simpleRequest(s, "/v1/pair", "", `{"version":1,"ticket":"`+p.Ticket+`"}`).Code != 401 {
+	s.invite.ExpiresAt = s.now().Add(-time.Second)
+	if simpleRequest(s, "/v1/pair", "", `{"version":2,"ticket":"`+p.Ticket+`"}`).Code != 401 {
 		t.Fatal("接受過期票券")
 	}
 	for range 30 {
@@ -174,12 +193,16 @@ func TestSetupAndDownloads(t *testing.T) {
 		t.Fatal("頁面外洩 Bearer")
 	}
 	for _, d := range []string{"Send", "Pull"} {
-		w := simpleRequest(s, "/shortcuts/TailBlink-Simple-"+d+".shortcut", "", "")
-		if w.Code != 200 || !strings.HasPrefix(w.Body.String(), "AEA1") {
-			t.Fatal("未含已簽署捷徑")
+		w := simpleRequest(s, "/shortcuts/TailBlink-"+d+".shortcut", "", "")
+		want := map[string][]byte{"Send": shortcutassets.Send, "Pull": shortcutassets.Pull}[d]
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), want) {
+			t.Fatal("應提供與 Tailscale 入口相同的已簽署捷徑")
 		}
 	}
-	pair(t, s)
+	// 必須兌換頁面本身的票券；另產生新 QR 也會使舊頁面失效，無法證明兌換後失效。
+	if w := simpleRequest(s, "/v1/pair", "", `{"version":2,"ticket":"`+p.Ticket+`"}`); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
 	if simpleRequest(s, "/setup/"+p.Ticket, "", "").Code != 404 {
 		t.Fatal("已使用頁面仍可用")
 	}
@@ -217,7 +240,7 @@ func TestSlowRequestDoesNotBlockRevocation(t *testing.T) {
 	done := make(chan struct{})
 	go func() { s.ServeHTTP(httptest.NewRecorder(), r); close(done) }()
 	// 送出部分 JSON 並停住，確認讀網路期間不持狀態鎖。
-	if _, err := writer.Write([]byte(`{"version":1,"ticket":"`)); err != nil {
+	if _, err := writer.Write([]byte(`{"version":2,"ticket":"`)); err != nil {
 		t.Fatal(err)
 	}
 	revoked := make(chan struct{})
@@ -243,11 +266,14 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestStartupAndUnexpectedExit(t *testing.T) {
-	s := New("測試", clipboard.NewMemory())
+	s := New(testDeviceID, "測試", clipboard.NewMemory())
 	defer s.Close()
-	wire := &fakeTunnel{make(chan struct{})}
+	var wire *fakeTunnel
 	var address string
-	s.start = func(_ context.Context, a string) (tunnel.Handle, error) { address = a; return wire, nil }
+	s.start = func(_ context.Context, a string) (tunnel.Handle, error) {
+		address, wire = a, &fakeTunnel{make(chan struct{})}
+		return wire, nil
+	}
 	original := http.DefaultTransport
 	defer func() { http.DefaultTransport = original }()
 	transport := &http.Transport{}
@@ -266,7 +292,7 @@ func TestStartupAndUnexpectedExit(t *testing.T) {
 	if !s.Ready() {
 		t.Fatal("已驗證仍未就緒")
 	}
-	pair(t, s)
+	first := pair(t, s)
 	wire.Close()
 	deadline := time.Now().Add(time.Second)
 	for s.Ready() && time.Now().Before(deadline) {
@@ -279,9 +305,18 @@ func TestStartupAndUnexpectedExit(t *testing.T) {
 		connection.Close()
 		t.Fatal("listener 殘留")
 	}
+	// 重建隧道後舊憑證失效，但 pair 內會核對 device_id 仍相同，手機可更新同一筆電腦。
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.SetActive(true)
+	if simpleRequest(s, "/v1/status", first, "").Code != 401 {
+		t.Fatal("重建後舊憑證仍可用")
+	}
+	pair(t, s)
 }
 func TestStartupFailureClearsSecrets(t *testing.T) {
-	s := New("測試", clipboard.NewMemory())
+	s := New(testDeviceID, "測試", clipboard.NewMemory())
 	defer s.Close()
 	s.start = func(context.Context, string) (tunnel.Handle, error) { return nil, errors.New("合成失敗") }
 	if s.Start(context.Background()) == nil || s.Ready() || s.Snapshot().PairingToken != "" {
@@ -289,7 +324,7 @@ func TestStartupFailureClearsSecrets(t *testing.T) {
 	}
 }
 func TestHealthRejectsRedirectAndWrongSession(t *testing.T) {
-	s := New("測試", clipboard.NewMemory())
+	s := New(testDeviceID, "測試", clipboard.NewMemory())
 	original := http.DefaultTransport
 	defer func() { http.DefaultTransport = original }()
 	for _, status := range []int{200, 302} {

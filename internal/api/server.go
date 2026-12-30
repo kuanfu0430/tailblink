@@ -142,7 +142,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	available := s.clipboard.Available(r.Context()) == nil
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
-		"device_name":         cfg.DeviceName,
+		"device_id":           cfg.DeviceID,
+		"device_name":         cfg.PublicName(),
 		"tailscale_device":    cfg.TailscaleDevice,
 		"platform":            runtime.GOOS,
 		"clipboard_available": available,
@@ -167,7 +168,7 @@ func (s *Server) readClipboard(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, clipboard.ErrNoText) || (err == nil && text == "") {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
-			"device_name": s.config.Snapshot().DeviceName,
+			"device_name": s.config.Snapshot().PublicName(),
 			"empty":       true,
 		})
 		return
@@ -189,7 +190,7 @@ func (s *Server) readClipboard(w http.ResponseWriter, r *http.Request) {
 	setMetrics(r, len(text), "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
-		"device_name": s.config.Snapshot().DeviceName,
+		"device_name": s.config.Snapshot().PublicName(),
 		"text":        text,
 	})
 }
@@ -240,7 +241,7 @@ func (s *Server) writeClipboard(w http.ResponseWriter, r *http.Request) {
 	setMetrics(r, len(text), "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
-		"device_name": s.config.Snapshot().DeviceName,
+		"device_name": s.config.Snapshot().PublicName(),
 		"bytes":       len(text),
 	})
 }

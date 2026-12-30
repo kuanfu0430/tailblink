@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuanfu0430/tailblink/internal/clipboard"
 	"github.com/kuanfu0430/tailblink/internal/config"
@@ -185,5 +189,101 @@ func TestDashboardRotationPersistsNewToken(t *testing.T) {
 	rotated.Body.Close()
 	if rotated.StatusCode != http.StatusSeeOther || store.Snapshot().PairingToken == oldToken {
 		t.Fatalf("status=%d token 未輪替", rotated.StatusCode)
+	}
+}
+
+func TestListenAcceptsOnlyFixedLoopback(t *testing.T) {
+	for _, address := range []string{"", "0.0.0.0:0", ":0", "[::]:0", "localhost:0", "192.168.1.2:0", "127.0.0.1"} {
+		if listener, err := Listen(address); err == nil {
+			listener.Close()
+			t.Fatalf("不應監聽 %q", address)
+		}
+	}
+}
+
+// brokenListener 模擬永久性 Accept 錯誤，並在埠釋放的當下嘗試寫設定。
+type brokenListener struct {
+	net.Listener
+	onRelease func()
+}
+
+func (brokenListener) Accept() (net.Conn, error) { return nil, errors.New("永久性錯誤") }
+func (l brokenListener) Close() error            { l.onRelease(); return l.Listener.Close() }
+
+func TestAcceptFailureStopsConfigWritesBeforeReleasingPort(t *testing.T) {
+	agent, _ := testAgent(t, nil)
+	// testAgent 的設定檔位置不外露，改用自己的 Store 以便核對位元組。
+	path := filepath.Join(t.TempDir(), "config.json")
+	store, _, err := config.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.store = store
+	before, _ := os.ReadFile(path)
+	listener, err := Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func() error {
+		return store.Update(func(c *config.Config) error { c.DeviceName = "舊快照"; return nil })
+	}
+	releases := 0
+	var writeAtRelease error
+	broken := brokenListener{listener, func() { releases++; writeAtRelease = write() }}
+	if err := agent.Run(context.Background(), broken); err == nil {
+		t.Fatal("Accept 錯誤應回報")
+	}
+	if releases == 0 || writeAtRelease == nil || write() == nil {
+		t.Fatalf("釋放埠時仍可寫設定（釋放 %d 次）", releases)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatalf("釋放埠後設定被改寫：%s", after)
+	}
+}
+
+// 釋放埠後，新程序可能已接手設定；仍在進行的操作不得再用舊快照覆蓋它。
+func TestShutdownStopsConfigWritesBeforeReleasingPort(t *testing.T) {
+	agent, store := testAgent(t, nil)
+	listener, err := Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	started, release := make(chan struct{}), make(chan struct{})
+	agent.prepareTailnet = func(context.Context) error { close(started); <-release; return nil }
+	if err := store.Update(func(c *config.Config) error { c.ConnectionMode = "choose"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- agent.Run(context.Background(), listener) }()
+	pending := make(chan error, 1)
+	go func() { pending <- agent.configureConnection(context.Background(), "tailscale") }()
+	<-started
+
+	request, _ := http.NewRequest(http.MethodPost, "http://"+address+"/local/shutdown", nil)
+	request.Header.Set("Authorization", "Bearer "+store.Snapshot().PairingToken)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("停止請求失敗：%v %v", response, err)
+	}
+	response.Body.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		next, err := Listen(address)
+		if err == nil {
+			next.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("未釋放埠")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	if err := <-pending; err == nil || store.Snapshot().Mode() != "choose" {
+		t.Fatal("釋放埠後仍改寫設定")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
