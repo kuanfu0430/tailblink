@@ -34,9 +34,10 @@
 - [ ] 依第 14 節實作與驗收 M2；桌面端已有候選實作；2026-09-07 最新指示要求 A／B 都使用 iPhone 捷徑，B 已授權改用 Cloudflare 臨時隧道，實作與驗收見第 13、14 節。
 - [x] 2026-12-30 依使用者指示與顧問討論後，定案 M3「兩支捷徑通吃所有電腦與兩種連線」（第 15 節）。此勾選僅代表文件完成。
 - [x] 2026-12-30 使用者選定兩支共用捷徑，並指定以 iPhone／iPad 已安裝 Tailscale 為前提，免除無 Tailscale 手機的測試。
-- [ ] 桌面端 `device_id`、票券配對與配對頁（15.5）。
+- [x] 桌面端 `device_id`、票券配對與配對頁（15.5）；三輪獨立審查的 P0–P2 已處理。
 - [x] 15.7 的實機可行性驗證完成，採用單一 `hosts.txt` 與分享選單清單。
-- [ ] 改寫正式捷徑並移除簡易連線專用捷徑（15.6），再做整體審查與實機驗收。
+- [x] 正式捷徑改為兩支通用，簡易連線專用捷徑已移除；macOS 15.8.3 原生測試 19 組通過。
+- [ ] M3 整體審查，以及 iPhone、Windows、Linux 實機驗收（15.8）。
 
 目前決策：Git 只追蹤目前版本的完整 Windows ZIP、Linux tar.gz 與其 checksum；裸執行檔、staging 及其他中繼輸出仍忽略。過往發行包保留於 Git 歷史，不保留在目前工作樹，避免測試者下載到舊品牌成品。
 
@@ -104,7 +105,7 @@ TailBlink 讓使用者在 iPhone 與 Windows／Linux 電腦之間手動傳送目
 - Windows 11 x64 剪貼簿取回至 iOS 26。
 - iOS Share Sheet 的純文字與網址傳送；網址在本版視為純文字。
 - Ubuntu 26.04 x86_64 GNOME Wayland 的雙向文字傳送。
-- 兩支固定捷徑：「TailBlink：傳送」與「TailBlink：取回」。
+- 兩支固定捷徑：「TailBlink：傳送」與「TailBlink：取回」，所有電腦與兩種連線共用。
 - iOS 端在需要時自動連線 Tailscale。
 - Windows 單一 EXE 自動安裝、通知區常駐、可切換的使用者登入自啟、Serve 設定、診斷與 QR 配對。
 - Ubuntu 一支安裝腳本、`systemd --user` 自啟、Serve 設定、診斷與 QR 配對。
@@ -135,7 +136,7 @@ TailBlink 讓使用者在 iPhone 與 Windows／Linux 電腦之間手動傳送目
 5. 只有需要新增 Serve path 時才顯示 Certificate Transparency 說明；先以目前使用者權限設定，權限不足才要求一次 UAC，且不得重設其他 Serve 設定。
 6. TailBlink 驗證公開 HTTPS health endpoint。
 7. 本機設定頁顯示可實際載入與掃描的限時 QR。
-8. iPhone 掃 QR，安裝兩支捷徑並點一下複製配對資料，再執行「取回」完成配對並取得電腦文字。先執行「傳送」時只完成配對，需再複製內容後執行一次。
+8. iPhone 掃 QR，首次安裝兩支捷徑，再按「加入這台電腦」；加入後只通知並結束（15.3）。
 
 TailBlink 不建立新的 tailnet、也不替兩台裝置執行 Tailscale 帳號配對；Windows 與 iPhone 必須已登入同一個 tailnet。安裝時不要求指定 peer 當下在線，避免 iPhone 暫時離線時阻擋桌面端設定。
 
@@ -152,15 +153,15 @@ TailBlink 不建立新的 tailnet、也不替兩台裝置執行 Tailscale 帳號
 
 ### 3.3 每日傳送
 
-1. 「TailBlink：傳送」先驗證共用設定；一般傳送以 Share Sheet input 為內容來源，沒有 input 才使用 iOS 剪貼簿。若剪貼簿是新配對資料則優先進行配對，本次不傳送。
-2. 捷徑呼叫 Tailscale Connect 並等待兩秒；已連線時保持連線。
+1. 「TailBlink：傳送」取得分享內容，沒有才用 iOS 剪貼簿；內容是配對資料時只加入電腦，不傳送。
+2. 有兩台以上電腦時選一次；所選為 A 才呼叫 Tailscale Connect 並等待兩秒。
 3. 捷徑送出 `POST /v1/clipboard/text`。
 4. Agent 驗證 token、內容類型與大小後寫入桌面剪貼簿。
 5. 捷徑顯示不需確認的短通知：「已傳到〈裝置名〉」。
 
 ### 3.4 每日取回
 
-1. 「TailBlink：取回」確認 Tailscale 已連線。
+1. 「TailBlink：取回」在有兩台以上電腦時選一次；所選為 A 才呼叫 Tailscale Connect。
 2. 捷徑呼叫 `GET /v1/clipboard/text`。
 3. Agent 即時讀取桌面剪貼簿，不讀取歷史或快取內容。
 4. 捷徑以 Local Only 寫入 iOS 剪貼簿。
@@ -217,7 +218,7 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 
 - JSON 欄位使用 `snake_case`。
 - 回應 `Content-Type` 為 `application/json; charset=utf-8`。
-- 除 `/health` 與限時 setup route 外都要求 `Authorization: Bearer <token>`。
+- 除 `/health`、限時配對頁與 `POST /v1/pair` 外都要求 `Authorization: Bearer <token>`。
 - token 比對使用 constant-time comparison。
 - request body 依 JSON 最壞跳脫量設定硬上限；解碼後文字上限固定為 1,048,576 bytes。
 - HTTP server 必須設定 header、read、write 與 idle timeout。
@@ -243,6 +244,7 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 ```json
 {
   "ok": true,
+  "device_id": "h_<32 個小寫十六進位字元>",
   "device_name": "工作電腦",
   "tailscale_device": "work-pc",
   "platform": "windows",
@@ -304,7 +306,11 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 }
 ```
 
-### 5.7 錯誤
+### 5.7 `POST /v1/pair`
+
+以一次性票券換取憑證，A 與 B 相同；格式與規則見 15.5。不要求 Bearer，每分鐘 30 次，與剪貼簿 API 分開計算；帶有 `Origin` 或 `Sec-Fetch-Site` 的請求在限流前即拒絕。可能回應 `400`、`401`、`403`、`405`、`413`、`429`。
+
+### 5.8 錯誤
 
 ```json
 {
@@ -339,25 +345,13 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 ### 6.2 限時設定頁
 
 - 只能由本機設定頁建立。
-- nonce 至少 192-bit，保存於記憶體，15 分鐘失效。
-- 公開 route 為 `/setup/<nonce>`，只在 tailnet 內透過 Serve 可達。
+- 頁面以 43 字元一次性票券識別，票券同時是配對頁路徑；保存於記憶體，A 為 15 分鐘、B 為 5 分鐘失效。
+- A 的公開 route 為 `/setup/<票券>`，只在 tailnet 內透過 Serve 可達。
 - 所有回應設定 `Cache-Control: no-store`、`Referrer-Policy: no-referrer` 與不依賴外站的 CSP。
-- access log 只記錄 `setup` route 類型，不記錄 nonce 或完整 URL。
-- 頁面內含兩個無秘密、已簽署的 `.shortcut` 下載與一個「複製配對資料」按鈕。
+- access log 只記錄 `setup` route 類型，不記錄票券或完整 URL。
+- 主按鈕為「加入這台電腦」，另有「複製配對資料」備援與兩支無秘密、已簽署的 `.shortcut` 下載；頁面不含長期 token。
 
-配對資料格式：
-
-```json
-{
-  "version": 1,
-  "base_url": "https://work-pc.example.ts.net/tailblink/v1",
-  "token": "<base64url>",
-  "device_name": "工作電腦",
-  "tailscale_device": "work-pc"
-}
-```
-
-捷徑在儲存前必須驗證 version、HTTPS、`.ts.net` hostname、token 格式與 `/status`。成功後保存同一份 JSON 到 `iCloud Drive/Shortcuts/TailBlink/config.json`，並清除剪貼簿中的配對資料。
+配對資料為 `{version:2, transport, base_url, ticket}`，見 15.5。捷徑驗證版本、連線方式與網址、票券格式後換取憑證，寫入 `iCloud Drive/Shortcuts/TailBlink/hosts.txt` 並讀回確認；只有來源是剪貼簿且成功，或票券已被電腦判定失效時，才清除剪貼簿中的配對資料。
 
 ## 7. 平台實作
 
@@ -403,45 +397,35 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 
 ## 8. iOS Shortcuts
 
-本節描述目前已發行的單主機捷徑。M3 實作完成時，以第 15 節的行為改寫本節並移除簡易連線專用捷徑。
+使用流程與清單規則見 15.3、15.4；本節只記錄兩支捷徑的共同與個別要求。
 
-### 8.1 `TailBlink：傳送`
+### 8.1 共同要求
 
-- 接受 Share Sheet 的 Text 與 URL。
-- 傳送內容以 Shortcut Input 優先，沒有才使用本次開始時取得的剪貼簿文字；兩種來源都拒絕空字串與配對 JSON。
-- config 不存在時提示複製配對資料；每次執行有新配對 JSON 時優先配對，即使舊設定損壞也可修復。不把配對 JSON 當作剪貼簿內容傳送。
-- `/status` 與 `/clipboard/text` 的文字位址必須先經過原生 `URL` action，再交給 `Get Contents of URL`，不得依賴 iOS 將 RTF 隱式轉為 URL。
-- 每次 `Get Contents of URL` 後必須明確使用 `Get Dictionary from Input` 解析 JSON；後續 `Get Dictionary Value` 只可讀取該 Dictionary 輸出，不得依賴 iOS 將文字隱式轉為辭典。
-- 呼叫 Tailscale Connect 並等待兩秒；日常傳輸只送一次 API request，新配對另需一次 /status 驗證。
-- POST JSON 至 `/clipboard/text`，解析回應後顯示短通知。
+- 有捷徑輸入時不讀剪貼簿；配對資料只用於加入電腦，完成後即結束。
+- 一台直接執行，兩台以上選一次；日常傳輸只送一個請求，不寫檔。
+- 只有 A 的電腦才執行 Tailscale Connect。
+- 位址必須先經過原生 `URL` action，再交給 `Get Contents of URL`；回應必須先以 `Get Dictionary from Input` 解析，再讀取欄位，不依賴 iOS 隱式轉型。
+- 所有 `If` action 只保留已填值的條件；不得存在會觸發「請選擇此動作中每個參數的值」的空白條件。
 
-### 8.2 `TailBlink：取回`
+### 8.2 個別要求
 
-- 與傳送捷徑使用相同 config 與連線流程。
-- 所有 `If` action 只保留必要且已填值的條件列；不得存在會觸發「請選擇此動作中每個參數的值」的空白條件。
-- `/status` 與 `/clipboard/text` 的位址同樣先經過原生 `URL` action。
-- `/status` 與 `/clipboard/text` 的回應同樣先經過 `Get Dictionary from Input`，再讀取 `ok`、`text` 或 `error`。
-- GET `/clipboard/text`。
-- API 的 `empty:true` 對應空 `text`；捷徑以 text 是否有內容決定，空值顯示「電腦剪貼簿沒有文字」，不清空手機剪貼簿。
-- 有文字時使用 Copy to Clipboard 並開啟 Local Only，再顯示短通知。
+- 傳送：接受 Share Sheet 的 Text 與 URL；拒絕空字串，不送出配對資料。
+- 取回：文字以 Local Only 寫入剪貼簿；電腦沒有文字時只通知，不清空手機剪貼簿。清單最後提供「移除電腦…」。
 
 ### 8.3 建立與交付
 
-- 每支捷徑先有 JSON build spec，並通過規格 validator。
+- Python builder 是唯一來源，由結構與流程測試把關。
 - 只使用 iOS／Tailscale 原生 actions，不使用 Run Shell Script 或 Run AppleScript。
 - 以版本控制的 Python builder 產生原生 action plist，再匯入 macOS Shortcuts 重開及 CLI 實測；iPhone／Windows 實機驗收另行記錄，不以簽署或檔案大小代替執行驗證。
 - builder 輸出經 `shortcuts sign --mode anyone` 簽署；解封後比對所有 actions 與參數，僅忽略簽署器移除的 WFWorkflowName 與重寫的 WFWorkflowClientVersion。manifest 記錄來源與成品 SHA-256，CI 拒絕 builder 與成品不一致。
 - 簽署前 artifact 不得含真實 endpoint、token 或個人資料。
 
-### 8.4 alpha.6 捷徑重建決策
+### 8.4 原生動作的既有教訓（v0.1.0-alpha.6）
 
-- 舊成品與 build spec 不一致：token 取值未綁定辭典、Save File 缺少目的檔名、未驗證設定欄位，取回也未處理錯誤與空值。`/status` 錯誤表示前綴已為空，須在建 URL 之前攔截，而非繼續增加型別轉換。
-- 合併配對與讀檔後的解析流程；所有取值明確綁定同一辭典，網址與認證直接引用動作輸出，避免跨分支命名變數漂移。
-- 新複製的配對 JSON 優先於既有檔案，通過格式與 `/status` 驗證後才覆寫 `Shortcuts/TailBlink/config.json`，因此可修復壞設定或更新已輪替的 token。
-- 傳送捷徑完成配對後停止，提示使用者複製要傳送的文字再執行；配對資料不得作為 payload。取回可在配對後立即取得電腦文字。
-- 原生驗收確認 Save File 會依內容型別改副檔名，須先 Set Name(config.json, WFDontIncludeFileExtension=false)，儲存後讀回存在才清除配對剪貼簿。Text(空字串) 仍可包含一個項目，傳送改用非空字串正則符合結果判斷，避免空內容走到 HTTP。
-- 配對頁以 UTF-8 Content-Disposition 檔名交付中文名稱，避免使用者繼續誤開 TailBlink-Send 2 等舊副本。
-- 成功前均檢查 API `ok`；空剪貼簿或錯誤不改寫手機文字。原生網路動作的連線／TLS 錯誤由 Shortcuts 呈現，不宣稱有該動作未提供的自訂 timeout 或 try/catch。
+- Save File 會依內容型別改副檔名，須先以 Set Name 指定檔名並保留副檔名，儲存後讀回確認。
+- 內容為空的 Text 動作仍可能包含一個項目，空字串須以正則判斷，不能用「沒有任何值」。
+- 成功前一律檢查 API `ok`；原生連線與 TLS 錯誤由 Shortcuts 呈現，捷徑無法攔截。
+- 下載捷徑以 UTF-8 Content-Disposition 提供中文檔名，避免誤開舊副本。
 
 ## 9. 安全與隱私
 
@@ -471,7 +455,8 @@ Tailscale Serve 會在代理前移除 `/tailblink` mount prefix，因此 Agent �
 - CI：format、vet、race tests、Windows x64 build、Linux x86_64 build、捷徑資料流與成品來源雜湊。
 - alpha.7：本機測試涵蓋完整交易保持 OS thread、所有成功／失敗／panic 路徑清理、狀態／讀寫互斥、取消、短暫占用恢復、永久占用截止及非占用錯誤不重試。舊版語意的隔離副本在「執行緒遷移」與「並行操作」兩項測試失敗，修正後通過。
 - Windows 原生測試 `TestWindowsClipboardIntegration` 含 100 輪 Unicode 寫入／狀態／讀回、90 個並行查詢／傳輸、另一 OS thread 持鎖後釋放、等待取消及持續占用後恢復；CI 的可丟棄 Windows runner 以 `TAILBLINK_WINDOWS_CLIPBOARD_TEST=1` 啟用。一般 go test 會略過此實體剪貼簿測試，避免改寫開發者內容。本次只完成 Windows 測試 EXE 交叉編譯，未取得 Windows 執行結果。
-- 2026-09-05 macOS 原生整合：17/17 通過。正式簽署成品已在 Mac 以中文名稱匯入並重開；QA 副本與設定已清理，原始剪貼簿已還原。涵蓋首次配對保存／讀回、分享 Unicode/CRLF/跳脫、剪貼簿 fallback、網址、取回、雙向空值、配對憑證拒送、1 MiB／超量、四種無效設定、失效 token、失敗配對保留設定及損壞設定修復。
+- 2026-12-30 M3 macOS 15.8.3 原生測試 19 組通過：QA 版由正式 builder 產生，只替換清單路徑、網址規則、Connect 與通知輸出；`testhost` 在 127.0.0.1 模擬兩台 A 與一台 B。不代表 iPhone 或真實網路。
+- 2026-09-05 舊版單主機捷徑的 macOS 原生整合：17/17 通過。正式簽署成品已在 Mac 以中文名稱匯入並重開；QA 副本與設定已清理，原始剪貼簿已還原。涵蓋首次配對保存／讀回、分享 Unicode/CRLF/跳脫、剪貼簿 fallback、網址、取回、雙向空值、配對憑證拒送、1 MiB／超量、四種無效設定、失效 token、失敗配對保留設定及損壞設定修復。
 - 原生測試從同一 builder 產生 QA 捷徑，只替換設定路徑、loopback URL 規則、移除 iOS ConnectIntent、將通知換為原生 Stop and Output；HTTP、檔案、JSON 與剪貼簿動作保持原生。testhost 使用真實 API 與記憶體剪貼簿，port 由 OS 在 127.0.0.1 分配。這些結果不代表 iPhone、Windows 剪貼簿或 Tailscale 跨裝置連線已驗收。
 
 ### 10.2 Windows 實機
@@ -510,19 +495,19 @@ Windows alpha 只有在「下載後雙擊一次、至多一次必要 UAC、iPhon
 
 ## 11. 發布
 
-目前版本為 **v0.2.0-alpha.5**（重開機重新配對修正，見 0.4），Windows 與 Linux 完整包由乾淨來源 commit `448ea1b` 建置，實際 commit 記錄於套件內 `SOURCE.txt`。先前 alpha.3 的建置來源為 `d2ec58333f7283d17e269ffeb18cfed34a7896ce`；不覆寫歷史套件的來源追溯記錄。
+以下套件內容描述 M3 起的組成；目前已發行的 alpha.5 仍含四支舊捷徑。目前版本為 **v0.2.0-alpha.5**（重開機重新配對修正，見 0.4），Windows 與 Linux 完整包由乾淨來源 commit `448ea1b` 建置，實際 commit 記錄於套件內 `SOURCE.txt`。先前 alpha.3 的建置來源為 `d2ec58333f7283d17e269ffeb18cfed34a7896ce`；不覆寫歷史套件的來源追溯記錄。
 
 目前 Git 工作樹追蹤 `dist/TailBlink-v0.2.0-alpha.5-windows-x64.zip`、`dist/TailBlink-v0.2.0-alpha.5-linux-x64.tar.gz` 及兩者 `.sha256`。舊版套件只保留在 Git 歷史及既有 Release，不留在目前檔案樹；早期 alpha.6／alpha.7 的相容性及本機建置紀錄不能套用到完整更名版本。
 
-Windows 套件包含 `TailBlink.exe`、已核對雜湊的 `tailblink-cloudflared-*`、第三方授權、`README-Windows.txt`、`Start-TailBlink.cmd`、`Uninstall-TailBlink.cmd`、四支 signed Shortcuts、`VERSION.txt`、`SOURCE.txt` 與涵蓋全部附帶檔案的 `SHA256SUMS.txt`。完整解壓後直接雙擊 EXE，不要求終端機或 Go toolchain；CMD 入口維持 ASCII／CRLF 及完整引號路徑。
+Windows 套件包含 `TailBlink.exe`、已核對雜湊的 `tailblink-cloudflared-*`、第三方授權、`README-Windows.txt`、`Start-TailBlink.cmd`、`Uninstall-TailBlink.cmd`、兩支 signed Shortcuts、`VERSION.txt`、`SOURCE.txt` 與涵蓋全部附帶檔案的 `SHA256SUMS.txt`。完整解壓後直接雙擊 EXE，不要求終端機或 Go toolchain；CMD 入口維持 ASCII／CRLF 及完整引號路徑。
 
-Linux 套件包含 `tailblink`、對應 cloudflared 及授權、四支 signed Shortcuts、安裝／解除安裝腳本、`tailblink.service`、版本／來源與 checksum 記錄。封裝檢查必須驗證可執行檔案的權限及 shell 腳本 LF 換行。
+Linux 套件包含 `tailblink`、對應 cloudflared 及授權、兩支 signed Shortcuts、安裝／解除安裝腳本、`tailblink.service`、版本／來源與 checksum 記錄。封裝檢查必須驗證可執行檔案的權限及 shell 腳本 LF 換行。
 
-發布前執行 Go 格式、vet、單元／整合／race 測試、捷徑來源與成品一致性、Windows 原生剪貼簿及 Debian 安裝／更新／移除回歸。macOS 負責解封四支已簽署捷徑，比對全部動作／參數；跨平台建置及驗證不代表完成 iPhone 或桌面 GUI 實機驗收。
+發布前執行 Go 格式、vet、單元／整合／race 測試、捷徑來源與成品一致性、Windows 原生剪貼簿及 Debian 安裝／更新／移除回歸。macOS 負責解封兩支已簽署捷徑，比對全部動作／參數；跨平台建置及驗證不代表完成 iPhone 或桌面 GUI 實機驗收。
 
 CI 不保存或產生真實配對 token。新增正式 GitHub Release 與倉庫網址更名是平台操作，不因檔案修改而自動完成。
 
-本版沒有自動更新。從先前命名版本升級時，TailBlink 會自動停用舊版自啟並結束仍在執行的舊版 Agent（見 0.4）；仍建議用原版解除安裝程式清除舊版 Serve path 與檔案。安裝後需重新安裝所需的兩支手機捷徑並配對；不提供舊名稱別名或憑證自動遷移。正常使用新版時，同一組捷徑不需因簡易隧道重啟而重裝，但必須掃新 QR。
+本版沒有自動更新。從先前命名版本升級時，TailBlink 會自動停用舊版自啟並結束仍在執行的舊版 Agent（見 0.4）；仍建議用原版解除安裝程式清除舊版 Serve path 與檔案。從 alpha.5 以前升級到 M3 須重裝兩支捷徑並逐台重新加入，設定格式已改，不能直接換回舊版程式。不提供舊名稱別名或憑證自動遷移。簡易隧道重啟後不需重裝捷徑，但必須掃新 QR。
 
 ## 12. 後續 Roadmap
 
@@ -541,19 +526,18 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 
 ### 13.1 最新授權與範圍
 
-2026-09-07 使用者同意簡易連線改為 Cloudflare Quick Tunnel，接受沒有 SLA、通道重建須重掃 QR，以及 Cloudflare 作為 HTTPS 終止與內容可見的信任方。撤回 Tailcat、原生 iPhone App、VPN／TestFlight 與永久手機通道要求。本節取代先前 M2 方案；不把本機測試視為所有平台實機驗收。簡易連線專用捷徑與單主機設定檔，待 M3 實作完成後改依第 15 節。
+2026-09-07 使用者同意簡易連線改為 Cloudflare Quick Tunnel，接受沒有 SLA、通道重建須重掃 QR，以及 Cloudflare 作為 HTTPS 終止與內容可見的信任方。撤回 Tailcat、原生 iPhone App、VPN／TestFlight 與永久手機通道要求。本節取代先前 M2 方案；不把本機測試視為所有平台實機驗收。簡易連線專用捷徑、`TailBlink-Simple/config.json`、版本 1 配對資料、「連接並取回」與「手機不需 Tailscale」均已由第 15 節取代；隧道生命週期與安全邊界仍有效。
 
-- A：既有 Tailscale 基建版保持原狀，包括 CLI／Serve、身分與 Bearer 認證、舊設定、自啟、QR 與兩支既有簽署捷徑。先前免 QR 新捷徑的未完工作不納入這次改動。
-- B：Windows 11 x64、Debian 13／Ubuntu 26.04 GNOME Wayland 桌面啟動 Cloudflare 臨時隧道；手機用相機掃 QR、安裝兩支「TailBlink：簡易傳送／簡易取回」，配對後以原生 HTTPS 動作收發。兩支簡易捷徑只需安裝一次，與 A 名稱、設定檔及成品分開，避免覆蓋既有配對。
-- Mac 僅用於建置、原生捷徑驗證，不新增 macOS 桌面產品。無手機 VPN、Cloudflare 帳號、網域或手動 CLI 要求。
+- A：既有 Tailscale 基建版的 CLI／Serve、身分與 Bearer 認證、自啟保持原狀；配對與捷徑改依第 15 節。
+- B：Windows 11 x64、Debian 13／Ubuntu 26.04 GNOME Wayland 桌面啟動 Cloudflare 臨時隧道；手機用相機掃 QR 加入電腦，以原生 HTTPS 動作收發。捷徑與 A 共用，見第 15 節。
+- Mac 僅用於建置、原生捷徑驗證，不新增 macOS 桌面產品。無 Cloudflare 帳號、網域或手動 CLI 要求。
 
 ### 13.2 B 使用流程與生命週期
 
 1. 桌面使用者選簡易連線，TailBlink 啟動隨發行版附帶的固定版本 cloudflared；綁定 OS 分配的空閒 `127.0.0.1` 埠，只轉發 B 專用 handler。
 2. cloudflared 產生 `https://<隨機名稱>.trycloudflare.com` 後，TailBlink 透過外部 HTTPS health 驗證本次隨機 session 挑戰，禁止重新導向；成功後才顯示可用及五分鐘 QR。網址尚未就緒／啟動失敗提供可理解的重試訊息，不假報已連線。
-3. QR 為本次 HTTPS 下的短效配對頁網址。手機相機掃碼即可開頁；首次依序安裝兩支捷徑，再按「連接並取回」把短效配對資料交給簡易取回捷徑。可提供複製配對資料的備援操作；不把長期 Bearer 憑證放入 QR。
-4. 捷徑驗證配對資料的版本、transport、完整 HTTPS trycloudflare hostname 與票券格式，POST `/v1/pair` 交換本次 token；成功後保存 `TailBlink-Simple/config.json` 並讀回驗證。只有成功才取代舊設定；同次取回可繼續執行。傳送收到配對資料時只配對，不誤送秘密。
-   備援來源為剪貼簿時，成功保存並核對 token 後清除已消耗票券，避免空取回／網路失敗後下一次誤當新配對。從連結或分享輸入配對時不清除手機原文；配對失敗亦不清除。
+3. QR 為本次 HTTPS 下的短效配對頁網址，手機相機掃碼即可開頁；加入電腦的操作見 15.3。不把長期 Bearer 憑證放入 QR。
+4. 捷徑以票券交換本次 token，寫入手機清單並讀回驗證；失敗時原清單不變。票券與剪貼簿的處理見 15.4。
 5. 日常傳送以 Share Sheet 文字優先，無分享輸入時讀剪貼簿；取回只有成功且非空才改寫剪貼簿。B 完全不呼叫 Tailscale 動作。網路失敗不自動重送 POST、不清空剪貼簿。
 6. 每次新 cloudflared 程序建立新的 session、票券及 token；重開機、程序結束／崩潰、切換入口後重建均須重掃。相同程序的短暫斷線由 cloudflared 重連；不承諾不關機就永遠有效。程序退出立即清除可用狀態、QR 與舊憑證，桌面按重新連接取得新 QR。
 7. 配對與憑證僅保存在桌面記憶體，隨 tunnel 結束失效；手機保存本次設定。解除連接立即撤銷 token 與票券；產生新 QR 不先撤銷仍有效的舊配對，新票券成功使用才取代。
@@ -561,8 +545,8 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 
 ### 13.3 API 與邊界
 
-- 僅開放本次 session 的 health、配對頁、兩支簡易捷徑下載、`POST /v1/pair` 及原文字 status／clipboard API；不得直接代理 Agent、dashboard、`/local/*` 或 A 的配對管理。
-- B 配對 JSON：`{version:1, transport:"cloudflare", base_url:"https://<host>.trycloudflare.com/v1", ticket:"<43字元>"}`。配對回傳 `{ok:true, version:1, transport:"cloudflare", base_url, token, device_name}`。桌面 QR 與票券五分鐘有效、一次使用、防重放；未知欄位／無效版本拒絕；`/pair` 兼容原生捷徑 JSON 欄位輸出的數字 `1` 與字串 `"1"`。
+- 僅開放本次 session 的 health、配對頁、兩支捷徑下載、`POST /v1/pair` 及原文字 status／clipboard API；不得直接代理 Agent、dashboard、`/local/*` 或 A 的配對管理。
+- B 配對格式見 15.5。桌面 QR 與票券五分鐘有效、一次使用、防重放。
 - 所有 B 文字 API 需要本次隨機高熵 Bearer token；B 不接受 Tailscale 身分 header 作授權，不 fallback 至 A token。HTTP Host 必須符合本次 tunnel 名稱；本機仍屬使用者 session 的信任邊界。
 - 公開 API 拒絕 Origin／Fetch Metadata 跨站請求，配對頁 GET 與下載例外；配對嘗試需限流。網頁無第三方資源，回應 no-store、no-referrer；不輸出票券、完整配對網址、token 或文字到日誌。cloudflared 原始輸出只解析網址、不寫入 TailBlink 日誌。
 - 沿用 UTF-8、1 MiB、空值及剪貼簿占用處理；原生捷徑始終明確指定 URL／Dictionary action 與資料來源。配對資料不能作為一般文字傳送。
@@ -570,7 +554,7 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 
 ### 13.4 封裝與相容性
 
-- Windows／Linux 發行包附固定版本且 SHA-256 核對的官方 cloudflared、授權文件及兩支新簡易捷徑；A 的原始兩支捷徑保持 byte-for-byte 不變。
+- Windows／Linux 發行包附固定版本且 SHA-256 核對的官方 cloudflared、授權文件及兩支共用捷徑。
 - cloudflared 以帶版本／內容識別的專用檔名安裝在 TailBlink 專用位置，Windows 自我安裝同步複製；已有相同檔案不覆寫執行中映像。啟動前驗證 hash，檔案缺少／損壞顯示重新解壓完整發行包提示，不要求使用者自行搜尋下載。
 - CI 與本機使用同一封裝腳本，檢查每個必要檔案、版本與所有 checksum；僅本機建置交付，本次未授權 push／GitHub Release 操作。
 - Windows 亦可封裝 Linux 成品：文字檔固定 UTF-8／LF，tar 明訂執行檔／腳本 0755、其他檔案 0644，重新開啟 tar 時須同時核對內容、權限與換行，不沿用建置主機的檔案模式。
@@ -580,7 +564,7 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 
 | 編號 | 驗收條件 |
 | --- | --- |
-| AC-QT-01 | A 設定／認證／捷徑成品不變，既有 Tailscale 回歸通過。 |
+| AC-QT-01 | 已由 M3 取代；A 的回歸見 15.8。 |
 | AC-QT-02 | 無 Tailscale 可啟動 B，外部 HTTPS health 通過後才顯示 QR；啟動逾時、缺檔、損壞、程序退出有正確提示。 |
 | AC-QT-03 | 原生捷徑安裝、配對保存、再次執行、分享／剪貼簿、空值、Unicode、多行、1 MiB／超量及失敗保留剪貼簿通過；iPhone 實機與 Mac QA 分開記錄。 |
 | AC-QT-04 | 重建隧道改網址／session 且舊 token 與 QR 失效，重掃可用；切回 A、正常停止及 Windows Job Object 清理可驗證。 |
@@ -671,6 +655,8 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 - 清單選項為「序號. 名稱」，同名時附上「（連線方式・識別碼末四碼）」；依序號取回該筆，不以名稱反查。逐字比對使用「符合文字」動作，不用「如果」的文字比較。
 - 依 `transport` 驗證網址：`tailscale` 只接受 `https://*.ts.net/tailblink/v1`，`cloudflare` 只接受 `https://*.trycloudflare.com/v1`。保存已驗證的原始網址，不採納伺服器回傳的另一個網址。
 - 所有電腦的憑證集中在同一檔案，手機或 iCloud 帳號外洩的影響範圍隨之擴大；維持各電腦可獨立撤銷。
+- 已知限制：寫入後讀回不符時會提示失敗，但檔案可能已改變；另一台裝置若在 iCloud 尚未同步 `hosts.txt` 前就加入電腦，可能覆蓋既有清單（推論，未實測）。兩者重新掃碼加入即可恢復。
+- 票券來自剪貼簿時，加入成功或被電腦判定失效（`not_paired`）後清除，避免下次執行又嘗試配對；連線失敗不清除。
 
 ### 15.5 桌面端與配對協定
 
@@ -686,7 +672,7 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 ### 15.6 升級與移除
 
 - 不寫舊設定遷移程式。新版捷徑只能從已升級電腦的配對頁取得，使用者當下按一次「加入這台電腦」即完成，遷移只會增加過渡鍵名與重複項目的風險。
-- 新捷徑沿用「TailBlink：傳送／取回」並取代舊版；兩支「簡易傳送／簡易取回」及其 builder、簽署、測試與封裝項目一併刪除，不保留停用代碼。
+- 新捷徑沿用「TailBlink：傳送／取回」並取代舊版；兩支「簡易傳送／簡易取回」及其 builder、簽署、測試與封裝項目，連同各捷徑的 `spec.json` 一併刪除，不保留停用代碼。
 - 舊 `TailBlink/config.json` 與 `TailBlink-Simple/config.json` 不讀、不自動刪除；README 提醒確認新版正常後手動刪除，因為 A 的舊檔仍含有效 token。
 - 捷徑收到舊版配對資料時，提示先更新該電腦的 TailBlink。配對頁提醒不要從舊版電腦重裝捷徑；即使誤裝，`hosts.txt` 不受影響，從新版電腦重裝即可恢復。
 
@@ -700,7 +686,7 @@ M2 僅執行第 13、14 節的單主機雙入口；未採用的 issue #1／#4 �
 | P0-3 | 從 Safari 與第三方 App 的分享選單執行「傳送」並顯示清單，分享內容不遺失，取消可乾淨結束。 | 重新評估分享入口的選擇方式並回報使用者。 |
 | P0-4 | B 隧道停止後，捷徑實際收到錯誤頁或名稱解析失敗。 | 只調整提示文字，不影響架構。可用 Mac 原生捷徑代測。 |
 
-驗證進度（2026-12-30，QA 捷徑與共用函式在分支 `probe/m3-shortcuts`）：
+驗證進度（2026-12-30，清單函式已併入正式 builder）：
 
 - P0-2：macOS 15.8.3 原生捷徑 19 項讀寫與名稱案例、單台略過、四台含同名選擇、取消均通過。使用者 iPhone（iOS 27.3.1）同樣 19 項全數通過，**P0-2 完成**，採用單一 `hosts.txt`。
 - P0-3：使用者 iPhone（iOS 27.3.1）由 Safari 與其他 App 的分享選單執行，顯示清單後網址（85 字）與文字（12 字）均完整保留，選到的電腦正確，**P0-3 完成**。直接在「捷徑」App 執行則沒有分享內容，正式版改取剪貼簿。iPhone 上的取消行為留待最終驗收。
