@@ -84,11 +84,13 @@ func TestStartupUpgradesConfigThenServes(t *testing.T) {
 		t.Fatalf("取得埠後應升級設定並保留 token：%s", data)
 	}
 
-	// 埠已取得但尚未開始服務時，連線會排隊等待，不會被誤判為沒有 Agent。
+	// 取得埠後、開始服務前送出的健康檢查會排隊；只要在正式期限內開始服務就會成功。
+	// 延遲若超過期限，探測方可能多啟動一個程序，但它拿不到埠，也不會碰設定
+	// （見 TestStartupLeavesConfigAloneWhenPortIsTaken）。
 	address := listener.Addr().String()
 	health := make(chan error, 1)
 	go func() {
-		response, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + address + "/v1/health")
+		response, err := (&http.Client{Timeout: probeTimeout}).Get("http://" + address + "/v1/health")
 		if err == nil {
 			response.Body.Close()
 			if response.StatusCode != http.StatusOK {

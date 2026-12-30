@@ -137,6 +137,18 @@ func Listen(address string) (net.Listener, error) {
 	return listener, nil
 }
 
+// ownerListener 釋放埠前先停止寫入設定：接手的程序取得埠後隨即讀取設定，
+// 之後不得再以舊快照改寫。正常結束與 Serve 自行失敗都經由 Close 釋放埠。
+type ownerListener struct {
+	net.Listener
+	store *config.Store
+}
+
+func (l ownerListener) Close() error {
+	l.store.Close()
+	return l.Listener.Close()
+}
+
 // Run 以 Listen 取得的 listener 提供服務，結束時關閉它。
 func (a *Agent) Run(ctx context.Context, listener net.Listener) error {
 	defer func() {
@@ -169,14 +181,12 @@ func (a *Agent) Run(ctx context.Context, listener net.Listener) error {
 		case <-done:
 			return
 		}
-		// Shutdown 會立即釋放埠，接手的程序隨即讀取設定；之後不得再以舊快照改寫。
-		a.store.Close()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownContext)
 	}()
 	a.logger.Info("agent_started", "address", listener.Addr().String())
-	err := server.Serve(listener)
+	err := server.Serve(ownerListener{listener, a.store})
 	close(done)
 	_ = a.dashboard.Close()
 	if errors.Is(err, http.ErrServerClosed) {

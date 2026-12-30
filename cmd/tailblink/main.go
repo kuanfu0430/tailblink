@@ -220,7 +220,10 @@ func openSettings(ctx context.Context, executable string) error {
 	return openURL(result.URL)
 }
 
-const agentService = "tailblink-agent"
+const (
+	agentService = "tailblink-agent"
+	probeTimeout = 600 * time.Millisecond
+)
 
 func ensureAgent(ctx context.Context, executable string) error {
 	if service, version, running := localAgent(ctx); running && service == agentService {
@@ -250,7 +253,7 @@ func ensureAgent(ctx context.Context, executable string) error {
 
 // localAgent 回報目前占用 Agent 埠的服務；舊版或其他版本也會回應同一個 health 格式。
 func localAgent(ctx context.Context) (service, version string, running bool) {
-	requestContext, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	requestContext, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, "http://"+agent.ListenAddress+"/v1/health", nil)
 	if err != nil {
