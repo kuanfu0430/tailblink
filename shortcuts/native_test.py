@@ -13,6 +13,7 @@ import plistlib
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -76,6 +77,17 @@ class Computer:
 
     def invite(self, **options):
         return json.dumps(self.call("invite", **options))
+
+    def exhaust_pair_limit(self):
+        """用無效票券耗盡正式伺服器每分鐘的配對次數；重新 start 後歸零。"""
+        body = json.dumps({"version": 2, "ticket": "x"}).encode()
+        for _ in range(31):
+            try:
+                urllib.request.urlopen(self.base_url + "/pair", data=body, timeout=10)
+            except urllib.error.HTTPError as error:
+                if error.code == 429:
+                    return
+        raise AssertionError("沒有觸發配對限流")
 
     def expect(self, text, *requests):
         state = self.call("state")
@@ -186,10 +198,35 @@ class Suite:
             used = computer.invite()
             assert self.shortcut("pull", used), self.error
             self.reset(self.office)
-            for ticket in (used, computer.invite(expired=True)):
+            for direction, ticket in (("send", used), ("pull", computer.invite(expired=True))):
                 self.clipboard(ticket)
-                assert "配對已失效" in self.shortcut("pull"), self.error
-                self.unchanged(self.office, clipboard=ticket)
+                assert "配對已失效" in self.shortcut(direction), self.error
+                self.unchanged(self.office, clipboard="")
+            # 清除後，下一次直接執行就是一般取回，不再嘗試配對。
+            assert self.shortcut("pull") == f"已從「{self.office.name}」取回", self.error
+            assert self.clipboard() == "電腦原文"
+
+    def bad_tickets_from_link(self):
+        for computer in (self.study, self.tunnel):
+            self.reset(self.office)
+            for direction in DIRECTIONS:
+                assert "配對已失效" in self.shortcut(direction, computer.invite(expired=True)), self.error
+            self.unchanged(self.office)
+
+    def other_pair_failures(self):
+        for computer in (self.study, self.tunnel):
+            self.reset(self.office)
+            ticket = computer.invite()
+            self.clipboard(ticket)
+            computer.call("error-page", on=True)
+            assert "重新掃描電腦上的 QR" in self.shortcut("send"), self.error
+            computer.call("error-page", on=False)
+            computer.exhaust_pair_limit()
+            assert self.shortcut("pull") == "配對嘗試太頻繁，請稍候再試。", self.error
+            computer.call("stop")
+            assert self.shortcut("pull") is None and self.error, self.ui
+            self.unchanged(self.office, clipboard=ticket)
+            computer.start()
 
     def legacy_pairing(self):
         self.reset(self.office)
@@ -338,7 +375,9 @@ class Suite:
             ("由剪貼簿加入第二台 A 與第三台 B：清除票券", self.pair_more_from_clipboard),
             ("重新加入：換網址、憑證與名稱，位置不變", self.pair_again_keeps_position),
             ("同一台由 A 改為 B，位置不變", self.switch_transport),
-            ("票券重放與過期：清單與剪貼簿不變", self.bad_tickets),
+            ("剪貼簿票券重放與過期：清除票券、清單不變，下次可正常取回", self.bad_tickets),
+            ("連結帶入的過期票券：剪貼簿不變", self.bad_tickets_from_link),
+            ("配對遇到錯誤頁、限流或離線：保留剪貼簿票券", self.other_pair_failures),
             ("舊版配對資料提示更新電腦", self.legacy_pairing),
             ("無效配對資料在連線前停止", self.invalid_pairing),
             ("單台略過清單，傳送與取回不寫檔", self.single_without_menu),

@@ -5,8 +5,7 @@ TailBlink v0.2.0-alpha.6 Windows x64 測試版
 不需安裝 Go。未購買 Windows code signing，SmartScreen 可能顯示警告。
 
 手機準備：
-先從 App Store 安裝 Tailscale App。即使電腦使用簡易連線，手機也要安裝，
-否則捷徑無法執行。
+先從 App Store 安裝 Tailscale App。電腦使用簡易連線時，手機也需要安裝。
 
 電腦選一種連線方式：
 執行 TailBlink.exe，程式會安裝至目前使用者、開啟設定頁並常駐通知區。

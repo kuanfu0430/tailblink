@@ -75,6 +75,19 @@ class TailBlinkWorkflow(HostsWorkflow):
         self.text("copied", self.action("detect.text", "clipboard-text", WFInput=clipboard))
         return self.end("source")
 
+    def discard_ticket(self, label):
+        """票券來自剪貼簿時清除，否則下次執行又會嘗試配對；由連結或分享帶入時不動剪貼簿。"""
+        self.begin(label, SHORTCUT_INPUT, 101)
+        self.set_clipboard(label + "/clear", self.text(label + "/empty", ""))
+        self.end(label)
+
+    def discard_rejected_ticket(self, response):
+        """/pair 只在票券錯誤、過期或已使用時回 not_paired；其他錯誤碼的票券可能仍有效。"""
+        code = self.value("pair/error-code", response, "error.code")
+        self.begin("pair/rejected", self.match("pair/is-rejected", code, r"\Anot_paired\z"))
+        self.discard_ticket("pair/discard-rejected")
+        self.end("pair/rejected")
+
     def pair(self, candidate, hosts):
         """以票券換取憑證並更新清單，然後結束；寫檔之前的任何失敗都不影響既有清單。"""
         self.begin("pair/legacy", self.match("pair/is-legacy", candidate, LEGACY_PATTERN))
@@ -86,7 +99,7 @@ class TailBlinkWorkflow(HostsWorkflow):
         self.require("pair/ticket-valid", ticket, TOKEN_PATTERN, PAIRING_HELP)
         transport, base = self.target("pair", data, PAIRING_HELP)
         response = self.request("pair/exchange", base, "/pair", invalid=self.connect("pair/connect", transport),
-                                body={"version": "2", "ticket": ticket})
+                                body={"version": "2", "ticket": ticket}, rejected=self.discard_rejected_ticket)
         self.require("pair/response-version", self.value("pair/response-version-value", response, "version"),
                      r"\A2\z", RESPONSE_HELP)
         device_id = self.value("pair/device-id", response, "device_id")
@@ -105,10 +118,7 @@ class TailBlinkWorkflow(HostsWorkflow):
         self.stop_unless("pair/composed", line, RESPONSE_HELP)
         updated = self.upsert("pair/update", hosts, line, device_id)
         self.stop_unless("pair/saved", self.save("pair/save", updated, self.hosts_path), SAVE_HELP)
-        # 票券只能用一次；留在剪貼簿會讓下次執行又嘗試配對。
-        self.begin("pair/from-clipboard", SHORTCUT_INPUT, 101)
-        self.set_clipboard("pair/clear-clipboard", self.text("pair/empty", ""))
-        self.end("pair/from-clipboard")
+        self.discard_ticket("pair/discard-used")
         self.stop("pair/done", "已加入「", name, "」")
 
     def remove_host(self, hosts):

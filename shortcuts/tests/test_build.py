@@ -16,6 +16,7 @@ from workflow import rich
 DIRECTIONS = ("send", "pull")
 CONNECT = "io.tailscale.ipn.ios.ConnectIntent"
 TICKET = "k" * 43
+REJECTED = "配對已失效，請在電腦上重新顯示配對 QR。"
 
 
 def actions(direction):
@@ -208,14 +209,54 @@ class FlowTests(unittest.TestCase):
                 self.assertNotIn("getclipboard", result.trace)
                 self.assertEqual(result.trace.count(CONNECT), computer.transport == "tailscale")
 
-    def test_pair_from_clipboard_clears_it_only_on_success(self):
+    def test_pair_from_clipboard_clears_it_on_success(self):
         for direction in DIRECTIONS:
             result = self.run_shortcut(direction, clipboard=self.study.invite(TICKET))
             self.assertEqual((result.notices, result.clipboard), (["已加入「書房 🖥️」"], ""))
-            replay = json.dumps({"version": 2, "transport": "tailscale", "base_url": self.study.base_url, "ticket": TICKET})
-            options = dict(clipboard=replay, files=self.hosts(self.office))
+
+    def test_rejected_ticket_is_cleared_only_from_clipboard(self):
+        for direction in DIRECTIONS:
+            for computer in (self.study, self.laptop):
+                files, dead = self.hosts(computer), computer.invite(TICKET)
+                computer.tickets.clear()
+                result = self.run_shortcut(direction, clipboard=dead, files=files)
+                self.assertEqual(result.notices, [REJECTED])
+                self.assert_untouched(result, dict(files=files))
+                # 清除要在通知之前；使用者看到提示時，剪貼簿已經可以正常使用。
+                self.assertEqual([kind for kind in result.trace if kind in ("setclipboard", "notification")],
+                                 ["setclipboard", "notification"])
+                self.assertEqual(result.requests, [(computer.name, "POST", "/pair")])
+                for clipboard in ("手機原文", dead):
+                    options = dict(clipboard=clipboard, files=files)
+                    result = self.run_shortcut(direction, share=dead, **options)
+                    self.assertEqual(result.notices, [REJECTED])
+                    self.assertNotIn("getclipboard", result.trace)
+                    self.assert_untouched(result, options)
+
+    def test_other_pair_errors_keep_the_ticket(self):
+        def error(**values):
+            return {"raw": {"ok": False, "error": values}}
+        cases = {"限流": error(code="rate_limited", message="配對嘗試太頻繁，請稍候再試。"),
+                 "未啟用": error(code="simple_unavailable", message="配對已失效，請重新掃描電腦 QR"),
+                 "相似的碼": error(code="not_paired_yet", message="其他錯誤"),
+                 "沒有碼": error(message="其他錯誤"), "沒有訊息": error(code="not_paired")}
+        for direction in DIRECTIONS:
+            for computer in (self.study, self.laptop):
+                for name, override in cases.items():
+                    computer.override = override
+                    options = dict(clipboard=computer.invite(TICKET), files=self.hosts(self.office))
+                    result = self.run_shortcut(direction, **options)
+                    self.assertEqual(len(result.notices), 1, name)
+                    self.assertNotIn("setclipboard", result.trace, name)
+                    self.assert_untouched(result, options)
+                computer.override = {}
+
+    def test_rejected_credential_never_clears_clipboard(self):
+        self.study.token, files = "Z" * 43, self.hosts(self.study)
+        for direction in DIRECTIONS:
+            options = dict(clipboard="手機原文", files=files)
             result = self.run_shortcut(direction, **options)
-            self.assertIn("配對已失效", result.notices[0])
+            self.assertEqual(result.notices, [REJECTED])
             self.assert_untouched(result, options)
 
     def test_pair_adds_in_order_and_updates_in_place(self):

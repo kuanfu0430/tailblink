@@ -101,8 +101,11 @@ class Workflow:
 
     # ---- 網路 ----
 
-    def request(self, label, base, path, *, invalid, token=None, body=None):
-        """回傳已確認 ok 的辭典；其他回應一律通知並結束。body 有值時為 POST。"""
+    def request(self, label, base, path, *, invalid, token=None, body=None, rejected=None):
+        """回傳已確認 ok 的辭典；其他回應一律通知並結束。body 有值時為 POST。
+
+        rejected(回應) 可在顯示電腦回報的錯誤之前加入動作。
+        """
         address = self.text(label + "/address", base, path)
         url = self.action("url", label + "/url", WFURLActionURL=rich(address))
         params = dict(WFURL=rich(url), WFHTTPMethod="GET", ShowHeaders=True,
@@ -120,6 +123,8 @@ class Workflow:
         self.otherwise(label + "/success")
         error = self.value(label + "/error", parsed, "error.message")
         self.begin(label + "/error-message", error)
+        if rejected:
+            rejected(parsed)
         self.stop(label + "/api-error", error)
         self.otherwise(label + "/error-message")
         self.stop(label + "/invalid-response", invalid)
