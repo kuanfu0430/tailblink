@@ -70,9 +70,10 @@ func (c Config) PublicName() string {
 
 // Store 讓 API 與設定頁安全共享最新設定。
 type Store struct {
-	path string
-	mu   sync.RWMutex
-	cfg  Config
+	path   string
+	mu     sync.RWMutex
+	cfg    Config
+	closed bool
 }
 
 func OpenStore(path string) (*Store, bool, error) {
@@ -99,11 +100,21 @@ func (s *Store) Update(update func(*Config) error) error {
 	if next == s.cfg {
 		return nil
 	}
+	if s.closed {
+		return errors.New("TailBlink 正在結束，設定未變更")
+	}
 	if err := Save(s.path, next); err != nil {
 		return err
 	}
 	s.cfg = next
 	return nil
+}
+
+// Close 等待進行中的寫入完成，之後拒絕變更；仍可讀取。
+func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
 }
 
 func DefaultPath() (string, error) {

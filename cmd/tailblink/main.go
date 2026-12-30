@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -65,10 +67,6 @@ func runAgent(executable string) error {
 	if err != nil {
 		return err
 	}
-	store, _, err := config.OpenStore(configPath)
-	if err != nil {
-		return err
-	}
 	logPath, err := logging.DefaultPath()
 	if err != nil {
 		return err
@@ -78,23 +76,19 @@ func runAgent(executable string) error {
 		return err
 	}
 	defer closer.Close()
-	service, err := agent.New(agent.Options{
-		PrepareTailnet: prepareTailnet,
-		Store:          store, Clipboard: clipboard.NewSystemBackend(), Tailnet: lazyTailnet{},
-		Shortcuts: webui.ShortcutAssets{Send: shortcutassets.Send, Pull: shortcutassets.Pull}, Logger: logger,
-	})
-	if err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// 必須在搶埠前完成；失敗時由下方 Listen 回報埠被占用。
+	// 必須在搶埠前完成，只使用舊版自己的設定；失敗時由搶埠回報埠被占用。
 	if err := retireLegacyAgent(ctx); err != nil {
 		logger.Warn("legacy_retire_failed", "error", err.Error())
 	}
+	service, listener, err := openAgent(agent.ListenAddress, configPath, logger)
+	if err != nil {
+		return err
+	}
 
 	agentDone := make(chan error, 1)
-	go func() { agentDone <- service.Run(ctx, agent.ListenAddress) }()
+	go func() { agentDone <- service.Run(ctx, listener) }()
 
 	desktop, err := startDesktopUI(ctx, executable, stop)
 	if err != nil {
@@ -115,6 +109,30 @@ func runAgent(executable string) error {
 		}
 		return agentErr
 	}
+}
+
+// openAgent 先取得監聽埠，才開啟設定。只有持有埠的程序可以建立、升級或改寫設定；
+// 否則啟動失敗的程序會以舊快照覆蓋執行中 Agent 剛完成的撤銷或其他變更。
+func openAgent(address, configPath string, logger *slog.Logger) (*agent.Agent, net.Listener, error) {
+	listener, err := agent.Listen(address)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, _, err := config.OpenStore(configPath)
+	if err != nil {
+		listener.Close()
+		return nil, nil, err
+	}
+	service, err := agent.New(agent.Options{
+		PrepareTailnet: prepareTailnet,
+		Store:          store, Clipboard: clipboard.NewSystemBackend(), Tailnet: lazyTailnet{},
+		Shortcuts: webui.ShortcutAssets{Send: shortcutassets.Send, Pull: shortcutassets.Pull}, Logger: logger,
+	})
+	if err != nil {
+		listener.Close()
+		return nil, nil, err
+	}
+	return service, listener, nil
 }
 
 // B 與首次選擇頁不需要 Tailscale；只有 A 查詢狀態時才尋找 CLI。

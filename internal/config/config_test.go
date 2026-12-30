@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -97,7 +96,7 @@ func writeVersion1(t *testing.T, path string) {
 	}
 }
 
-// 多個程序可能同時升級同一份設定，輸掉寫檔的一方仍會使用記憶體中的值，因此每次推導都必須相同。
+// 同一份 version 1 不論由誰、何時升級，都必須是同一台電腦。
 func TestIndependentUpgradesAgreeOnDeviceID(t *testing.T) {
 	// 固定值：推導方式若改變，尚未升級與已升級的程序會各得不同結果。
 	const want = "h_dd8933c244a5cb69087a4e26d88e3f90"
@@ -109,33 +108,17 @@ func TestIndependentUpgradesAgreeOnDeviceID(t *testing.T) {
 		}
 	}
 
+	// 舊版 Agent 結束前可能把設定寫回 version 1；第二次升級仍須得到並保存同一個值。
 	path := filepath.Join(t.TempDir(), "config.json")
-	writeVersion1(t, path)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Go(func() {
-			<-start
-			store, _, err := OpenStore(path)
-			if err != nil {
-				// Windows 不允許取代另一方正在讀取的檔案；該程序會啟動失敗，不會留下不同的值。
-				if runtime.GOOS != "windows" {
-					t.Error(err)
-				}
-				return
-			}
-			if got := store.Snapshot().DeviceID; got != want {
-				t.Errorf("並行升級得到 %q", got)
-			}
-		})
-	}
-	close(start)
-	wg.Wait()
-
-	// 仍在執行的舊版 Agent 可能把設定寫回 version 1；再次升級仍須是同一台電腦。
-	writeVersion1(t, path)
-	if cfg, _, err := LoadOrCreate(path); err != nil || cfg.DeviceID != want {
-		t.Fatalf("寫回 version 1 後再升級得到 %q（%v）", cfg.DeviceID, err)
+	for range 2 {
+		writeVersion1(t, path)
+		if _, _, err := LoadOrCreate(path); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(path)
+		if !strings.Contains(string(data), `"version": 2`) || !strings.Contains(string(data), `"device_id": "`+want+`"`) {
+			t.Fatalf("磁碟上不是預期的 version 2 設定：%s", data)
+		}
 	}
 }
 

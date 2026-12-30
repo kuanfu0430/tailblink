@@ -124,18 +124,21 @@ func (a *Agent) redeemPairing(ticket string) (pairing.Invite, config.Config, err
 	return invite, a.store.Snapshot(), nil
 }
 
-func (a *Agent) Run(ctx context.Context, address string) error {
-	if address == "" {
-		address = ListenAddress
-	}
+// Listen 取得 Agent 的監聽埠，只接受固定 loopback 位址。
+func Listen(address string) (net.Listener, error) {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil || host != "127.0.0.1" {
-		return errors.New("Agent 只能監聽固定 loopback 位址")
+		return nil, errors.New("Agent 只能監聽固定 loopback 位址")
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return fmt.Errorf("Agent 無法使用 %s；請確認 port 是否已被其他程式占用: %w", address, err)
+		return nil, fmt.Errorf("Agent 無法使用 %s；請確認 port 是否已被其他程式占用: %w", address, err)
 	}
+	return listener, nil
+}
+
+// Run 以 Listen 取得的 listener 提供服務，結束時關閉它。
+func (a *Agent) Run(ctx context.Context, listener net.Listener) error {
 	defer func() {
 		a.modeMu.Lock()
 		defer a.modeMu.Unlock()
@@ -166,12 +169,14 @@ func (a *Agent) Run(ctx context.Context, address string) error {
 		case <-done:
 			return
 		}
+		// Shutdown 會立即釋放埠，接手的程序隨即讀取設定；之後不得再以舊快照改寫。
+		a.store.Close()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownContext)
 	}()
-	a.logger.Info("agent_started", "address", address)
-	err = server.Serve(listener)
+	a.logger.Info("agent_started", "address", listener.Addr().String())
+	err := server.Serve(listener)
 	close(done)
 	_ = a.dashboard.Close()
 	if errors.Is(err, http.ErrServerClosed) {
