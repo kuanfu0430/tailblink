@@ -3,27 +3,37 @@ package config
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	CurrentVersion = 1
-	tokenBytes     = 32
+	CurrentVersion     = 2
+	tokenBytes         = 32
+	fallbackDeviceName = "TailBlink 電腦"
+	maxPublicNameRunes = 64
 )
+
+var deviceIDPattern = regexp.MustCompile(`\Ah_[0-9a-f]{32}\z`)
 
 var ErrUnsupportedVersion = errors.New("不支援的設定版本")
 
 // Config 是桌面 Agent 唯一的持久設定，不包含任何剪貼簿內容。
 type Config struct {
-	Version         int    `json:"version"`
+	Version int `json:"version"`
+	// DeviceID 讓手機認得同一台電腦；隨機產生、永久保存，不是憑證，也不含硬體資訊。
+	DeviceID        string `json:"device_id"`
 	DeviceName      string `json:"device_name"`
 	TailscaleDevice string `json:"tailscale_device,omitempty"`
 	PairingToken    string `json:"pairing_token"`
@@ -36,6 +46,24 @@ func (c Config) Mode() string {
 		return "tailscale"
 	}
 	return c.ConnectionMode
+}
+
+// PublicName 是對外輸出的裝置名稱。捷徑以文字樣板組 JSON，且設定檔每行一筆，
+// 因此移除引號、反斜線、控制字元與各種換行，避免名稱改變手機端的設定結構。
+func (c Config) PublicName() string {
+	name := strings.Map(func(r rune) rune {
+		if r == '"' || r == '\\' || r == utf8.RuneError || unicode.In(r, unicode.Cc, unicode.Zl, unicode.Zp) {
+			return -1
+		}
+		return r
+	}, c.DeviceName)
+	if runes := []rune(strings.TrimSpace(name)); len(runes) > maxPublicNameRunes {
+		name = string(runes[:maxPublicNameRunes])
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		return fallbackDeviceName
+	}
+	return name
 }
 
 // Store 讓 API 與設定頁安全共享最新設定。
@@ -96,30 +124,46 @@ func DefaultPath() (string, error) {
 	return filepath.Join(base, "tailblink", "config.json"), nil
 }
 
+// Load 只讀取，不寫檔。version 1 缺少的 device_id 只補在記憶體，由 LoadOrCreate 保存。
 func Load(path string) (Config, error) {
+	cfg, _, err := load(path)
+	return cfg, err
+}
+
+func load(path string) (cfg Config, upgraded bool, err error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return Config{}, err
+		return Config{}, false, err
 	}
 
-	var cfg Config
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return Config{}, fmt.Errorf("設定檔格式無效: %w", err)
+		return Config{}, false, fmt.Errorf("設定檔格式無效: %w", err)
 	}
 	if err := ensureJSONEOF(dec); err != nil {
-		return Config{}, err
+		return Config{}, false, err
+	}
+	if cfg.Version == 1 && cfg.DeviceID == "" {
+		if cfg.DeviceID, err = generateDeviceID(); err != nil {
+			return Config{}, false, err
+		}
+		cfg.Version, upgraded = CurrentVersion, true
 	}
 	if err := cfg.Validate(); err != nil {
-		return Config{}, err
+		return Config{}, false, err
 	}
-	return cfg, nil
+	return cfg, upgraded, nil
 }
 
 func LoadOrCreate(path string) (Config, bool, error) {
-	cfg, err := Load(path)
+	cfg, upgraded, err := load(path)
 	if err == nil {
+		if upgraded {
+			if err := Save(path, cfg); err != nil {
+				return Config{}, false, err
+			}
+		}
 		return cfg, false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -128,7 +172,7 @@ func LoadOrCreate(path string) (Config, bool, error) {
 
 	hostname, hostErr := os.Hostname()
 	if hostErr != nil || strings.TrimSpace(hostname) == "" {
-		hostname = "TailBlink 電腦"
+		hostname = fallbackDeviceName
 	}
 	hostname = strings.TrimSuffix(strings.TrimSpace(hostname), ".")
 	if dot := strings.IndexByte(hostname, '.'); dot > 0 {
@@ -139,8 +183,13 @@ func LoadOrCreate(path string) (Config, bool, error) {
 	if err != nil {
 		return Config{}, false, err
 	}
+	deviceID, err := generateDeviceID()
+	if err != nil {
+		return Config{}, false, err
+	}
 	cfg = Config{
 		Version:         CurrentVersion,
+		DeviceID:        deviceID,
 		DeviceName:      hostname,
 		TailscaleDevice: hostname,
 		PairingToken:    token,
@@ -220,6 +269,14 @@ func GenerateToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
+func generateDeviceID() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("無法產生裝置識別碼: %w", err)
+	}
+	return "h_" + hex.EncodeToString(raw), nil
+}
+
 func ValidToken(token string) bool {
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	return err == nil && len(raw) == tokenBytes
@@ -231,6 +288,9 @@ func (c Config) Validate() error {
 	}
 	if c.Version != CurrentVersion {
 		return fmt.Errorf("%w: %d", ErrUnsupportedVersion, c.Version)
+	}
+	if !deviceIDPattern.MatchString(c.DeviceID) {
+		return errors.New("裝置識別碼格式無效")
 	}
 	if strings.TrimSpace(c.DeviceName) == "" {
 		return errors.New("裝置名稱不可空白")
